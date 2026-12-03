@@ -112,18 +112,26 @@ class ClusterContractsTest {
         assertTrue(ClusterContracts.resultResponse(fixture("result-recorded.json"), id))
     }
 
-    @Test fun resourcePairsAreTransportedWithTheCompleteClusterGeneration() {
-        val files = listOf(
-            "{\"role\":\"qnx-resource-pack\",\"file\":\"qnx-resource-i18n-ru-a9-light.kzb\",\"size\":3,\"sha256\":\"${"7".repeat(64)}\"}",
-            "{\"role\":\"qnx-resource-ledger\",\"file\":\"qnx-resource-i18n-ru-a9-light.json\",\"size\":3,\"sha256\":\"${"8".repeat(64)}\"}",
-        )
+    @Test
+    fun resourcePairsAreTransportedWithTheCompleteClusterGeneration() {
+        val files =
+            listOf(
+                "{\"role\":\"qnx-resource-pack\",\"file\":\"qnx-resource-i18n-ru-a9-light.kzb\"," +
+                    "\"size\":3,\"sha256\":\"${"7".repeat(64)}\"}",
+                "{\"role\":\"qnx-resource-ledger\",\"file\":\"qnx-resource-i18n-ru-a9-light.json\"," +
+                    "\"size\":3,\"sha256\":\"${"8".repeat(64)}\"}",
+            )
         val frame = ready().replace("]}}\n", "," + files.joinToString(",") + "]}}\n")
         val metadata = ClusterContracts.takeResponse(frame.toByteArray(), testId).second!!
         assertEquals(listOf("request", "qnx-resource-pack", "qnx-resource-ledger"), metadata.files.map { it.role })
         val network = ClusterContracts.networkHeader(metadata.files).toString(Charsets.US_ASCII)
         assertTrue(network.contains("qnx-resource-pack"))
         assertTrue(network.contains("qnx-resource-ledger"))
-        assertTrue(runCatching { ClusterContracts.takeResponse(frame.replace("qnx-resource-pack", "unknown-role").toByteArray(), testId) }.isFailure)
+        assertTrue(
+            runCatching {
+                ClusterContracts.takeResponse(frame.replace("qnx-resource-pack", "unknown-role").toByteArray(), testId)
+            }.isFailure,
+        )
     }
 
     private fun ready(): String =

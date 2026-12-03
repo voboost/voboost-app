@@ -6,7 +6,7 @@ fe0df26fd73ec914bbeda13bb9c5571e1f335d50ba4fcfa8a0ae3655e0c96d33  src/test/resou
 26a1cfeefeba15780a9fcd03c6a0c90480c67efa00b417bc219174c2684d7f7b  src/test/resources/product/channel/invalid/http-url.json
 eb8fad5ddf70bf9e1eccaac4a0191853cc45a5e41b4d131084224e06fbb23e4a  src/test/resources/product/channel/invalid/unknown-field.json
 b44902f9cf9b959846c30db5d11b6b765e6397d26d0a19d506f07567b1c22d42  src/test/resources/product/channel/valid/beta.json
-a961afc9fc35ba36ce3d5ec564fd80f4e6cdbfe1e1fc1b9d0df7d3eebedd82a9  src/test/resources/product/voboost.schema.json
+66c81ecce14f38a074125f3ec8abfd67ae98f68e2489be32be66a05146e7bfb2  src/test/resources/product/voboost.schema.json
 ed606cd39f04f35026b9e122f074285ef3347c189d85f5e9e69b403fcec53852  src/test/resources/product/voboost/invalid/bad-agent-name.json
 09eee971d6b4d905a85f76ba10af186e2ed1a9f3e46693195b9d94abda12ad03  src/test/resources/product/voboost/invalid/bad-filename.json
 fe0df26fd73ec914bbeda13bb9c5571e1f335d50ba4fcfa8a0ae3655e0c96d33  src/test/resources/product/voboost/invalid/duplicate-key.json

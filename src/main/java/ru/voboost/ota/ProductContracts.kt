@@ -124,6 +124,28 @@ internal data class ProductCompatibility(
             "\"agentEntryAbi\":$agentEntryAbi,\"implantAbi\":$implantAbi}"
 }
 
+internal data class ProductResourceFile(
+    val file: String,
+    val size: Long,
+    val sha256: String,
+) {
+    fun canonical(): String = "{\"file\":${jsonString(file)},\"size\":$size,\"sha256\":${jsonString(sha256)}}"
+}
+
+internal data class ProductResource(
+    val owner: String,
+    val locale: String,
+    val targetPackage: String,
+    val compatibilitySchema: Long,
+    val overlayPackage: String,
+    val coverageLedger: ProductResourceFile,
+) {
+    fun canonical(): String =
+        "{\"owner\":${jsonString(owner)},\"locale\":${jsonString(locale)},\"targetPackage\":${jsonString(targetPackage)}," +
+            "\"compatibilitySchema\":$compatibilitySchema,\"overlayPackage\":${jsonString(overlayPackage)}," +
+            "\"coverageLedger\":${coverageLedger.canonical()}}"
+}
+
 internal data class ProductArtifact(
     val role: String,
     val file: String,
@@ -134,6 +156,7 @@ internal data class ProductArtifact(
     val versionCode: Long?,
     val certificateSha256: String?,
     val abi: String?,
+    val resource: ProductResource? = null,
 ) {
     fun canonical(): String =
         buildString {
@@ -143,6 +166,7 @@ internal data class ProductArtifact(
             versionCode?.let { append(",\"versionCode\":$it") }
             certificateSha256?.let { append(",\"certificateSha256\":${jsonString(it)}") }
             abi?.let { append(",\"abi\":${jsonString(it)}") }
+            resource?.let { append(",\"resource\":${it.canonical()}") }
             append('}')
         }
 }
@@ -187,7 +211,8 @@ internal data class ProductManifest(
             )
             requireContract(compatibility.agentCatalogSchema == 2L, "Unsupported agent catalog schema")
             val array = json.getJSONArray("artifacts")
-            requireContract(array.length() in 23..1024, "Artifact count is outside bound")
+            val minimumArtifacts = REQUIRED_FILES.size + 1 // One Android agent module is required.
+            requireContract(array.length() in minimumArtifacts..1024, "Artifact count is outside bound")
             val artifacts = (0 until array.length()).map { parseArtifact(array.getJSONObject(it)) }
             validateInventory(artifacts)
             val canonical =
@@ -210,7 +235,7 @@ private data class ArtifactContract(
 
 private fun parseArtifact(json: JSONObject): ProductArtifact {
     val baseKeys = setOf("role", "file", "size", "sha256", "activation")
-    val allowed = baseKeys + setOf("packageName", "versionCode", "certificateSha256", "abi")
+    val allowed = baseKeys + setOf("packageName", "versionCode", "certificateSha256", "abi", "resource")
     requireContract(json.keys().asSequence().toSet().all { it in allowed }, "Unknown artifact field")
     requireContract(baseKeys.all(json::has), "Missing artifact field")
     val file = json.getString("file")
@@ -227,24 +252,45 @@ private fun parseArtifact(json: JSONObject): ProductArtifact {
     val packageName = json.optString("packageName").takeIf { json.has("packageName") }
     val versionCode = if (json.has("versionCode")) integer(json, "versionCode") else null
     val certificate = json.optString("certificateSha256").takeIf { json.has("certificateSha256") }
-    if (role == "app") {
+    val resource = if (json.has("resource")) parseResource(json.getJSONObject("resource")) else null
+    requireContract((role == "resource-apk") == (resource != null), "Resource descriptor does not match artifact role")
+    if (role == "app" || resource != null) {
+        val expectedPackage = resource?.overlayPackage ?: "ru.voboost"
         requireContract(
-            packageName == "ru.voboost" && versionCode != null && versionCode in 1..2_100_000_000L && certificate != null,
+            packageName == expectedPackage && versionCode != null && versionCode in 1..2_100_000_000L && certificate != null,
             "Incomplete APK identity",
         )
         requireSha256(requireNotNull(certificate), "certificateSha256")
     } else {
-        requireContract(packageName == null && versionCode == null && certificate == null, "APK metadata on non-app artifact")
+        requireContract(packageName == null && versionCode == null && certificate == null, "APK metadata on non-APK artifact")
     }
-    return ProductArtifact(role, file, size, sha256, activation, packageName, versionCode, certificate, abi)
+    return ProductArtifact(role, file, size, sha256, activation, packageName, versionCode, certificate, abi, resource)
+}
+
+private fun parseResource(json: JSONObject): ProductResource {
+    requireKeys(
+        json,
+        setOf("owner", "locale", "targetPackage", "compatibilitySchema", "overlayPackage", "coverageLedger"),
+        "resource",
+    )
+    val ledger = json.getJSONObject("coverageLedger")
+    requireKeys(ledger, setOf("file", "size", "sha256"), "coverageLedger")
+    return ProductResource(
+        json.getString("owner"),
+        json.getString("locale"),
+        json.getString("targetPackage"),
+        integer(json, "compatibilitySchema"),
+        json.getString("overlayPackage"),
+        ProductResourceFile(ledger.getString("file"), integer(ledger, "size"), ledger.getString("sha256")),
+    )
 }
 
 private fun validateInventory(artifacts: List<ProductArtifact>) {
-    val files = mutableSetOf<String>()
+    val files = mutableMapOf<String, ProductArtifact>()
     val roles = mutableMapOf<String, Int>()
     var previous: Pair<Int, String>? = null
     artifacts.forEach { artifact ->
-        requireContract(files.add(artifact.file), "Duplicate artifact filename")
+        requireContract(files.put(artifact.file, artifact) == null, "Duplicate artifact filename")
         roles[artifact.role] = roles.getOrDefault(artifact.role, 0) + 1
         val key = classifyArtifact(artifact.file).rank to artifact.file
         previous?.let {
@@ -254,8 +300,112 @@ private fun validateInventory(artifacts: List<ProductArtifact>) {
     }
     REQUIRED_FILES.forEach { requireContract(it in files, "Required artifact is missing: $it") }
     requireContract(artifacts.any { it.role == "agent-module" }, "Agent module is missing")
-    roles.filterKeys { it !in setOf("implant", "lsplant", "agent-module", "qnx-agent-module") }.values.forEach {
+    val repeatableRoles =
+        setOf(
+            "implant",
+            "lsplant",
+            "agent-module",
+            "qnx-agent-module",
+            "resource-apk",
+            "resource-ledger",
+            "qnx-resource-pack",
+            "qnx-resource-ledger",
+        )
+    roles.filterKeys { it !in repeatableRoles }.values.forEach {
         requireContract(it == 1, "Duplicate singleton role")
+    }
+    validateResourceInventory(files)
+}
+
+private fun validateResourceInventory(files: Map<String, ProductArtifact>) {
+    val overlayPackages = mutableSetOf<String>()
+    val androidLedgers = mutableSetOf<String>()
+    for (artifact in files.values) {
+        val resource = artifact.resource
+        if (resource != null) {
+            validateResourceIdentity(artifact.file, resource)
+            requireContract(overlayPackages.add(resource.overlayPackage), "Duplicate resource overlay package")
+            val descriptor = resource.coverageLedger
+            val ledger = files[descriptor.file]
+            requireContract(
+                descriptor.file == artifact.file.removeSuffix(".apk") + ".json" &&
+                    ledger != null && ledger.role == "resource-ledger" &&
+                    ledger.size == descriptor.size && ledger.sha256 == descriptor.sha256,
+                "Resource ledger absent or identity differs",
+            )
+            androidLedgers.add(descriptor.file)
+        }
+        val peer =
+            when (artifact.role) {
+                "qnx-resource-pack" -> files[artifact.file.removeSuffix(".kzb") + ".json"]
+                "qnx-resource-ledger" -> files[artifact.file.removeSuffix(".json") + ".kzb"]
+                else -> continue
+            }
+        requireContract(peer != null, "QNX resource requires exact same-stem pack and ledger")
+    }
+    requireContract(
+        files.values.none { it.role == "resource-ledger" && it.file !in androidLedgers },
+        "Resource ledger must have exactly one resource APK owner",
+    )
+}
+
+private fun validateResourceIdentity(
+    file: String,
+    resource: ProductResource,
+) {
+    val matchesProfile =
+        if (file.startsWith("resource-i18n-en-")) {
+            val profile = file.removePrefix("resource-i18n-en-").removeSuffix(".apk")
+            resource.owner == "i18n-en" && resource.locale == "en" &&
+                ENGLISH_RESOURCE_PACKAGES[profile] == (resource.targetPackage to resource.overlayPackage)
+        } else {
+            resource.owner == "i18n-ru" && resource.locale == "ru"
+        }
+    requireContract(
+        matchesProfile && resource.compatibilitySchema == 1L &&
+            resource.targetPackage.length <= 255 && JAVA_PACKAGE.matches(resource.targetPackage) &&
+            resource.overlayPackage.length <= 255 && JAVA_PACKAGE.matches(resource.overlayPackage) &&
+            resource.overlayPackage.startsWith("ru.voboost.translation.") && resource.targetPackage != resource.overlayPackage,
+        "Resource APK identity rejected",
+    )
+}
+
+private val JAVA_PACKAGE = Regex("[A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z][A-Za-z0-9_]*)+")
+private val RESOURCE_STEM = Regex("[a-z0-9]+(?:-[a-z0-9]+)*")
+private val ENGLISH_RESOURCE_PACKAGES =
+    mapOf(
+        "setting-a11" to ("com.qinggan.app.setting" to "ru.voboost.translation.setting.a11.en"),
+        "launcher-a9" to ("com.qinggan.app.launcher" to "ru.voboost.translation.launcher.en"),
+        "launcher-a11" to ("com.qinggan.app.launcher" to "ru.voboost.translation.launcher.a11.en"),
+        "systemui-a9" to ("com.qinggan.systemui" to "ru.voboost.translation.systemui.en"),
+        "media-a9" to ("com.qinggan.media" to "ru.voboost.translation.media.en"),
+        "media-a11" to ("com.qinggan.media" to "ru.voboost.translation.media.a11.en"),
+    )
+
+private fun classifyResource(file: String): ArtifactContract? {
+    val suffix = file.substringAfterLast('.')
+    val qnxPrefix = "qnx-resource-i18n-ru-"
+    val ruPrefix = "resource-i18n-ru-"
+    val enPrefix = "resource-i18n-en-"
+    val qnx = file.startsWith(qnxPrefix)
+    val stem =
+        when {
+            qnx -> file.removePrefix(qnxPrefix).substringBeforeLast('.')
+            file.startsWith(ruPrefix) -> file.removePrefix(ruPrefix).substringBeforeLast('.')
+            file.startsWith(enPrefix) -> {
+                val profile = file.removePrefix(enPrefix).substringBeforeLast('.')
+                if (profile !in ENGLISH_RESOURCE_PACKAGES) return null
+                profile
+            }
+            else -> return null
+        }
+    if (stem.length > (if (qnx) 96 else 128) || !RESOURCE_STEM.matches(stem)) return null
+    return when {
+        qnx && suffix == "kzb" -> ArtifactContract("qnx-resource-pack", "agent-generation", "qnx-aarch64", 23, 16L * 1024 * 1024)
+        qnx && suffix == "json" -> ArtifactContract("qnx-resource-ledger", "agent-generation", "qnx-aarch64", 24, 1024L * 1024)
+        !qnx && suffix == "apk" -> ArtifactContract("resource-apk", "agent-generation", rank = 21, maxSize = 16L * 1024 * 1024)
+        !qnx && suffix == "json" -> ArtifactContract("resource-ledger", "agent-generation", rank = 22, maxSize = 1024L * 1024)
+        else -> null
     }
 }
 
@@ -284,6 +434,7 @@ private fun classifyArtifact(file: String): ArtifactContract {
         "libvoboost-runtime-cluster.so" -> ArtifactContract("qnx-runtime", "agent-generation", "qnx-aarch64", rank = 19)
 
         else -> {
+            classifyResource(file)?.let { return it }
             if (file.matches(Regex("^libagent-[a-z0-9]+(?:-[a-z0-9]+)*\\.so$"))) {
                 return ArtifactContract("qnx-agent-module", "agent-generation", "qnx-aarch64", rank = 20)
             }

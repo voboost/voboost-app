@@ -47,7 +47,7 @@ configurations.configureEach {
     }
 }
 
-val appVersionCode = 1_000_019
+val appVersionCode = 1_000_022
 require(appVersionCode in 1..2_100_000_000) {
     "Android versionCode must satisfy the product contract 1..2100000000"
 }

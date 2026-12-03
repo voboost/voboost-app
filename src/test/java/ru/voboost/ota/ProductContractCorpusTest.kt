@@ -1,5 +1,6 @@
 package ru.voboost.ota
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Test
 import java.io.File
@@ -62,6 +63,67 @@ class ProductContractCorpusTest {
         )) {
             assertThrows(Exception::class.java) { ProductManifest.parse(document(bad)) }
         }
+    }
+
+    @Test
+    fun manifestInventoryAcceptsCanonicalAndroidAndQnxResources() {
+        val manifest = ProductManifest.parse(resourceDocument())
+        assertEquals(
+            listOf("resource-apk", "resource-ledger", "qnx-resource-pack", "qnx-resource-ledger"),
+            manifest.artifacts.takeLast(4).map { it.role },
+        )
+    }
+
+    @Test
+    fun rejectsInvalidResourceIdentitiesAndCompanions() {
+        val doc = resourceDocument().decodeToString()
+        val invalid =
+            listOf(
+                Triple("resource-i18n-en-launcher-a9", "resource-i18n-en-fake-a9", "Unknown artifact"),
+                Triple("com.qinggan.app.launcher", "com.qinggan.app.other", "Resource APK identity rejected"),
+                Triple("\"compatibilitySchema\":1", "\"compatibilitySchema\":2", "Resource APK identity rejected"),
+                Triple("launcher-a9.json", "launcher-a11.json", "Resource ledger absent or identity differs"),
+                Triple("a9-light.kzb", "a9-other.kzb", "QNX resource requires exact same-stem pack and ledger"),
+            )
+        for ((source, replacement, message) in invalid) {
+            val rejected =
+                assertThrows(ProductContractException::class.java) {
+                    ProductManifest.parse(doc.replaceFirst(source, replacement).toByteArray())
+                }
+            assertEquals(message, rejected.message)
+        }
+    }
+
+    private fun resourceDocument(): ByteArray {
+        val base = File("src/test/resources/product/voboost/valid/minimal.json").readText().removeSuffix("]}\n")
+        val hash = "a".repeat(64)
+        val stem = "resource-i18n-en-launcher-a9"
+        val overlay = "ru.voboost.translation.launcher.en"
+        val resource =
+            "{\"owner\":\"i18n-en\",\"locale\":\"en\",\"targetPackage\":\"com.qinggan.app.launcher\"," +
+                "\"compatibilitySchema\":1,\"overlayPackage\":\"$overlay\"," +
+                "\"coverageLedger\":{\"file\":\"$stem.json\",\"size\":1,\"sha256\":\"$hash\"}}"
+
+        fun row(
+            role: String,
+            file: String,
+            extra: String = "",
+        ): String {
+            return "{\"role\":\"$role\",\"file\":\"$file\",\"size\":1,\"sha256\":\"$hash\",\"activation\":\"agent-generation\"$extra}"
+        }
+
+        val rows =
+            listOf(
+                row(
+                    "resource-apk",
+                    "$stem.apk",
+                    ",\"packageName\":\"$overlay\",\"versionCode\":1,\"certificateSha256\":\"$hash\",\"resource\":$resource",
+                ),
+                row("resource-ledger", "$stem.json"),
+                row("qnx-resource-pack", "qnx-resource-i18n-ru-a9-light.kzb", ",\"abi\":\"qnx-aarch64\""),
+                row("qnx-resource-ledger", "qnx-resource-i18n-ru-a9-light.json", ",\"abi\":\"qnx-aarch64\""),
+            )
+        return (base + "," + rows.joinToString(",") + "]}\n").toByteArray()
     }
 
     private fun assertCorpus(

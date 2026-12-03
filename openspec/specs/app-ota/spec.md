@@ -83,10 +83,24 @@ The app SHALL compare the complete candidate artifact list with daemon-confirmed
 
 A strictly newer metadata-only release with no changed artifact rows SHALL still persist and pass exact `voboost.json` plus signature with an empty ordered changed/body-handle list. The daemon independently validates the installed closure and commits the new product manifest. `NoUpdate` SHALL mean only that the signed target SemVer is equal to or older than the active SemVer.
 
+#### Scenario: The product manifest includes translation artifacts
+
+- **WHEN** a canonical signed release lists Android translation APKs and coverage ledgers or QNX resource packs and ledgers
+- **THEN** the courier admits only canonical resource identities with the required companions and retains them in the complete artifact inventory
+- **AND** an invalid resource descriptor or companion rejects the manifest before any artifact body download or daemon proposal
+
 #### Scenario: Agent and native artifacts change together
 
 - **WHEN** candidate agent and native rows differ while other rows match active identities
 - **THEN** the plan contains both changed rows and no unchanged row
+
+# Gate: ./gradlew testReleaseUnitTest --tests ru.voboost.ota.ProductContractCorpusTest.manifestInventoryAcceptsCanonicalAndroidAndQnxResources
+
+Gate contract: Maps: Requirement `Every changed artifact is downloaded without applicability selection`; Scenario `The product manifest includes translation artifacts`. Preconditions: A canonical manifest fixture lists an Android APK and ledger and a QNX pack and ledger. Observable result: The parsed inventory retains all four resource roles in order. Evidence boundary: Host manifest codec only; signature verification, download, proposal, and activation are not exercised.
+
+# Gate: ./gradlew testReleaseUnitTest --tests ru.voboost.ota.ProductContractCorpusTest.rejectsInvalidResourceIdentitiesAndCompanions
+
+Gate contract: Maps: Requirement `Every changed artifact is downloaded without applicability selection`; Scenario `The product manifest includes translation artifacts`. Preconditions: Manifest variants have an invalid Android profile, target package, compatibility schema, or ledger reference, or a QNX pack with no matching ledger. Observable result: The parser rejects each variant with the expected contract error. Evidence boundary: Host manifest codec only; download, proposal, and activation are not exercised.
 
 # Gate: ./gradlew testUnit --tests ru.voboost.ota.OtaPlannerTest.downloadPlanContainsEveryChangedRoleWithoutApplicability
 
