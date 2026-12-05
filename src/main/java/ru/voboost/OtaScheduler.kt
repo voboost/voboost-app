@@ -17,6 +17,6 @@ object OtaScheduler {
                 .setPersisted(true)
                 .setPeriodic(PERIOD_MS)
                 .build()
-        return context.getSystemService(JobScheduler::class.java).schedule(job)
+        return context.getSystemService(JobScheduler::class.java).ensurePeriodic(job)
     }
 }

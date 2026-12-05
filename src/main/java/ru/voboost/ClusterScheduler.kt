@@ -15,7 +15,7 @@ object ClusterScheduler {
     private var rerun = false
 
     fun schedule(context: Context): Int =
-        scheduler(context).schedule(
+        scheduler(context).ensurePeriodic(
             builder(context, REPAIR_JOB_ID)
                 .setPersisted(true)
                 .setPeriodic(REPAIR_PERIOD_MS)
