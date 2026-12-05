@@ -23,14 +23,21 @@ import javax.xml.parsers.DocumentBuilderFactory
 @Config(sdk = [28], manifest = Config.NONE)
 class SchedulerRecoveryReceiverTest {
     @Test
-    fun recoveryRestoresOnePersistedJobIdempotently() {
+    fun recoveryRestoresPeriodicJobsAndWakesClusterDeliveryIdempotently() {
         val context = RuntimeEnvironment.getApplication()
         val receiver = SchedulerRecoveryReceiver()
         repeat(2) {
             val result = deliverOrdered(context, receiver)
             assertEquals(JobScheduler.RESULT_SUCCESS to "scheduler-ready", result)
         }
-        val job = context.getSystemService(JobScheduler::class.java).allPendingJobs.single { it.id == OtaScheduler.JOB_ID }
+        val scheduler = context.getSystemService(JobScheduler::class.java)
+        assertEquals(
+            setOf(OtaScheduler.JOB_ID, ClusterScheduler.REPAIR_JOB_ID, ClusterScheduler.WAKE_JOB_ID),
+            scheduler.allPendingJobs.map { it.id }.toSet(),
+        )
+        val wake = scheduler.getPendingJob(ClusterScheduler.WAKE_JOB_ID)!!
+        assertEquals(0L, wake.minLatencyMillis)
+        val job = scheduler.getPendingJob(OtaScheduler.JOB_ID)!!
         assertEquals(OtaScheduler.JOB_ID, job.id)
         assertEquals(OtaJobService::class.java.name, job.service.className)
         assertTrue(job.isPersisted)
@@ -48,7 +55,10 @@ class SchedulerRecoveryReceiverTest {
             JobScheduler.RESULT_FAILURE to "scheduler-failed",
             deliverOrdered(context, SchedulerRecoveryReceiver()),
         )
-        assertEquals(listOf(ClusterScheduler.REPAIR_JOB_ID), scheduler.allPendingJobs.map { it.id })
+        assertEquals(
+            setOf(ClusterScheduler.REPAIR_JOB_ID, ClusterScheduler.WAKE_JOB_ID),
+            scheduler.allPendingJobs.map { it.id }.toSet(),
+        )
     }
 
     @SuppressLint("UnspecifiedRegisterReceiverFlag") // This host fixture runs only API 28.

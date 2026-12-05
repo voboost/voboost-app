@@ -112,6 +112,7 @@ class ClusterSchedulerTest {
         val scheduler = context.getSystemService(JobScheduler::class.java)
         scheduler.cancelAll()
         BootReceiver().onReceive(context, Intent(Intent.ACTION_BOOT_COMPLETED))
+        assertNotNull(scheduler.getPendingJob(ClusterScheduler.WAKE_JOB_ID))
         repeat(5) { ClusterWakeReceiver().onReceive(context, Intent(ClusterScheduler.WAKE_ACTION).putExtra("agentId", "ignored")) }
         assertEquals(
             setOf(
