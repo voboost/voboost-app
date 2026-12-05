@@ -10,6 +10,7 @@ import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.system.StructStat
+import ru.voboost.androidPrivateDirectoryOpenFlags
 import java.io.File
 import java.io.FileDescriptor
 import java.io.FileOutputStream
@@ -203,10 +204,7 @@ internal object PlatformApkShareFileOps : ApkShareFileOps {
         val descriptor =
             Os.open(
                 path.path,
-                OsConstants.O_RDONLY or
-                    OPEN_DIRECTORY_FLAG or
-                    OsConstants.O_CLOEXEC or
-                    OsConstants.O_NOFOLLOW,
+                androidPrivateDirectoryOpenFlags(),
                 0,
             )
         return try {
@@ -484,7 +482,6 @@ private const val REGULAR_TYPE = 32768 // 0100000
 private const val DIRECTORY_OWNER_ONLY = 448 // 0700
 private const val FILE_OWNER_READ_WRITE = 384 // 0600
 private const val FILE_OWNER_READ_ONLY = 256 // 0400
-private const val OPEN_DIRECTORY_FLAG = 65536 // Linux O_DIRECTORY, 00200000
 private val DIRECTORY_PERMISSIONS =
     setOf(
         PosixFilePermission.OWNER_READ,
