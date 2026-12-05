@@ -89,18 +89,14 @@ A strictly newer metadata-only release with no changed artifact rows SHALL still
 - **THEN** the courier admits only canonical resource identities with the required companions and retains them in the complete artifact inventory
 - **AND** an invalid resource descriptor or companion rejects the manifest before any artifact body download or daemon proposal
 
+# Gate: ./gradlew testReleaseUnitTest --tests ru.voboost.ota.ProductContractCorpusTest
+
+Gate contract: Maps: Requirement `Every changed artifact is downloaded without applicability selection`; Scenario `The product manifest includes translation artifacts`. Preconditions: The host fixture supplies canonical resource rows and variants with incorrect roles, profiles, or companions. Observable result: The named tests retain valid resource rows and reject invalid resource inventories. Evidence boundary: Host manifest codec only. Installation and application of translations are outside this check.
+
 #### Scenario: Agent and native artifacts change together
 
 - **WHEN** candidate agent and native rows differ while other rows match active identities
 - **THEN** the plan contains both changed rows and no unchanged row
-
-# Gate: ./gradlew testReleaseUnitTest --tests ru.voboost.ota.ProductContractCorpusTest.manifestInventoryAcceptsCanonicalAndroidAndQnxResources
-
-Gate contract: Maps: Requirement `Every changed artifact is downloaded without applicability selection`; Scenario `The product manifest includes translation artifacts`. Preconditions: A canonical manifest fixture lists an Android APK and ledger and a QNX pack and ledger. Observable result: The parsed inventory retains all four resource roles in order. Evidence boundary: Host manifest codec only; signature verification, download, proposal, and activation are not exercised.
-
-# Gate: ./gradlew testReleaseUnitTest --tests ru.voboost.ota.ProductContractCorpusTest.rejectsInvalidResourceIdentitiesAndCompanions
-
-Gate contract: Maps: Requirement `Every changed artifact is downloaded without applicability selection`; Scenario `The product manifest includes translation artifacts`. Preconditions: Manifest variants have an invalid Android profile, target package, compatibility schema, or ledger reference, or a QNX pack with no matching ledger. Observable result: The parser rejects each variant with the expected contract error. Evidence boundary: Host manifest codec only; download, proposal, and activation are not exercised.
 
 # Gate: ./gradlew testUnit --tests ru.voboost.ota.OtaPlannerTest.downloadPlanContainsEveryChangedRoleWithoutApplicability
 
@@ -165,6 +161,11 @@ The Android client SHALL connect only to abstract stream socket `voboost.ota.v1`
 - **WHEN** the client sends active/propose requests and receives the copied native golden responses
 - **THEN** framing, canonical payload bytes, FD order/count and typed results match the native contract exactly
 
+#### Scenario: A response read exposes ancillary descriptors
+
+- **WHEN** the socket exposes response descriptors after any header or body read or the EOF probe, including incomplete or failed reads
+- **THEN** the read worker closes every descriptor delivered by that read and the client rejects the exchange without reading further bytes or parsing a response
+
 # Gate: ./gradlew testUnit --tests ru.voboost.ota.LocalSocketDaemonOtaGatewayTest.goldenFramesAndDescriptorOrderMatchNativeFixtures
 
 Gate contract: Maps: Requirement `Native OTA transport uses one exact abstract LocalSocket exchange`; Scenario `Golden native requests and responses cross the client seam`. Preconditions: Exact copied native request/response fixtures and retained fake descriptors are available. Observable result: The named test observes byte-identical payloads, big-endian framing, zero active FDs, canonical proposal FD order, zero output-flush calls and typed response decoding. Evidence boundary: Host socket seam only; the rooted emulator gate executes Android LocalSocket and the native server together.
@@ -181,9 +182,13 @@ Gate contract: Maps: Requirement `Native OTA transport uses one exact abstract L
 
 Gate contract: Maps: Requirement `Native OTA transport uses one exact abstract LocalSocket exchange`; hostile transport branches. Preconditions: The host seam injects EOF, timeout, oversized/noncanonical frames, wrong FD counts, response FDs, repeated requests and a foreign peer UID. Observable result: Every malformed exchange returns unavailable or throws within the bounded lifecycle, closes resources, repeated candidate bytes remain byte-identical, and a foreign peer UID is rejected before any payload byte is sent. Evidence boundary: Host seam only; native replay map and daemon-side SO_PEERCRED are server-owned tests.
 
+# Gate: ./gradlew testUnit --tests ru.voboost.ota.LocalSocketDaemonOtaGatewayTest.responseDescriptorsAreDrainedBeforeAnotherReadOrFailureReturns
+
+Gate contract: Maps: Requirement `Native OTA transport uses one exact abstract LocalSocket exchange`; Scenario `A response read exposes ancillary descriptors`. Preconditions: The host seam exposes live host descriptors with an invalid or partial header, a partial or failed body read, and a trailing byte during the EOF probe. Observable result: The gateway returns unavailable after closing every descriptor from the offending read, with no further read. Evidence boundary: Host socket seam and host descriptor lifetime; Android LocalSocket and `SCM_RIGHTS` interoperation require device evidence.
+
 # Gate: ./gradlew testUnit --tests ru.voboost.ota.LocalSocketDaemonOtaGatewayTest.cancellationClosesStalledSocketsAndProposalDuplicatesWithoutParsing
 
-Gate contract: Maps: Requirement `Native OTA transport uses one exact abstract LocalSocket exchange`; coroutine cancellation. Preconditions: The socket seam stalls connect, active-response read, and proposal-response read after duplicating retained descriptors. Observable result: Each coroutine rethrows `CancellationException`, closes its socket, closes every proposal duplicate exactly once, and never reaches response descriptor inspection/parsing. Evidence boundary: Host blocking seam only; Android LocalSocket close-unblock behavior remains part of device interoperability.
+Gate contract: Maps: Requirement `Native OTA transport uses one exact abstract LocalSocket exchange`; coroutine cancellation. Preconditions: The socket seam stalls connect, active-response read, and proposal-response read after duplicating retained descriptors. Observable result: Each coroutine rethrows `CancellationException`, closes its socket, closes every proposal duplicate exactly once, and skips response parsing. A started read still drains its ancillary descriptors when it exits. Evidence boundary: Host blocking seam only; Android LocalSocket close-unblock behavior remains part of device interoperability.
 
 ### Requirement: Terminal acknowledgement retires only its exact transaction
 

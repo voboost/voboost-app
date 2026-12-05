@@ -14,6 +14,7 @@ import ru.voboost.AppReadAuthority
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.FileDescriptor
+import java.io.FileInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -241,6 +242,37 @@ class LocalSocketDaemonOtaGatewayTest {
             assertArrayEquals(first.payload(), second.payload())
         }
 
+    // Every read owns its ancillary descriptors even when the bytes are incomplete or the read throws.
+    @Test
+    fun responseDescriptorsAreDrainedBeforeAnotherReadOrFailureReturns() =
+        kotlinx.coroutines.test.runTest {
+            val response = frame(fixture("response-active.json"))
+            assertResponseDescriptorsRejected(byteArrayOf(0, 8, 0, 1), descriptorRead = 1)
+            assertResponseDescriptorsRejected(response.copyOf(2), descriptorRead = 1)
+            assertResponseDescriptorsRejected(response.copyOf(5), descriptorRead = 2)
+            assertResponseDescriptorsRejected(response, descriptorRead = 2)
+            assertResponseDescriptorsRejected(response, descriptorRead = 2, failRead = true)
+            assertResponseDescriptorsRejected(response + byteArrayOf(1), descriptorRead = 3)
+        }
+
+    private suspend fun assertResponseDescriptorsRejected(
+        bytes: ByteArray,
+        descriptorRead: Int,
+        failRead: Boolean = false,
+    ) {
+        val fixture = java.io.File("src/test/resources/native-ota-wire/response-active.json")
+        fixture.inputStream().use { first ->
+            fixture.inputStream().use { second ->
+                val descriptors = arrayOf(first.fd, second.fd)
+                val socket = AncillaryResponseSocket(bytes, descriptors, descriptorRead, failRead)
+                val gateway = LocalSocketDaemonOtaGateway(QueueFactory(socket)) { FileInputStream(it).close() }
+                assertEquals(DaemonActiveResult.Unavailable, gateway.activeRelease())
+                assertTrue("descriptor batch from read $descriptorRead was left open", descriptors.none(FileDescriptor::valid))
+                assertEquals(descriptorRead, socket.readCount)
+            }
+        }
+    }
+
     @Test
     fun cancellationClosesStalledSocketsAndProposalDuplicatesWithoutParsing() =
         kotlinx.coroutines.runBlocking {
@@ -349,7 +381,7 @@ class LocalSocketDaemonOtaGatewayTest {
         }
         assertTrue("cancellation did not close the socket", socket.closed.await(2, TimeUnit.SECONDS))
         assertTrue(socket.closeCount > 0)
-        assertEquals(0, socket.inboundCalls)
+        assertEquals(if (socket.stallConnect) 0 else 1, socket.inboundCalls)
     }
 
     private class QueueFactory(vararg sockets: DaemonSocket) : DaemonSocketFactory {
@@ -412,7 +444,40 @@ class LocalSocketDaemonOtaGatewayTest {
         fun writtenBytes(): Int = written.size()
     }
 
-    private class StalledSocket(private val stallConnect: Boolean = false) : DaemonSocket {
+    private class AncillaryResponseSocket(
+        bytes: ByteArray,
+        private val descriptors: Array<FileDescriptor>,
+        private val descriptorRead: Int,
+        private val failRead: Boolean,
+    ) : DaemonSocket by RecordingSocket() {
+        private val source = ByteArrayInputStream(bytes)
+        private var pending: Array<FileDescriptor>? = null
+        var readCount = 0
+            private set
+
+        override val input: InputStream =
+            object : InputStream() {
+                override fun read(): Int = withAncillary(source::read)
+
+                override fun read(
+                    bytes: ByteArray,
+                    offset: Int,
+                    length: Int,
+                ): Int = withAncillary { source.read(bytes, offset, length) }
+            }
+
+        private fun withAncillary(read: () -> Int): Int {
+            if (++readCount == descriptorRead) {
+                pending = descriptors
+                if (failRead) throw IOException("read failed after delivering descriptors")
+            }
+            return read()
+        }
+
+        override fun inboundFileDescriptors(): Array<FileDescriptor>? = pending.also { pending = null }
+    }
+
+    private class StalledSocket(val stallConnect: Boolean = false) : DaemonSocket {
         val entered = CountDownLatch(1)
         val closed = CountDownLatch(1)
         var closeCount = 0

@@ -58,8 +58,6 @@ internal class OtaCoordinator(
             require(changed.sumOf(ProductArtifact::size) <= MAX_CHANGED_BYTES) { "Changed artifact closure exceeds app bound" }
             // Admission must fail before any network download or descriptor
             // open, not at the gateway after the FD budget is spent.
-            // Admission must fail before any network download or descriptor
-            // open, not at the gateway after the FD budget is spent.
             require(changed.size <= LocalSocketDaemonOtaGateway.MAX_CHANGED_DESCRIPTORS) {
                 "Changed descriptor count exceeds the gateway admission bound"
             }

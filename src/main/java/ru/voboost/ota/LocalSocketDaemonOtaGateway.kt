@@ -32,6 +32,7 @@ internal interface DaemonSocket : Closeable {
 
     fun setOutboundFileDescriptors(descriptors: Array<FileDescriptor>?)
 
+    /** Transfers ownership of the latest ancillary batch to the reader. */
     fun inboundFileDescriptors(): Array<FileDescriptor>?
 
     fun abort() = close()
@@ -106,13 +107,16 @@ internal class AndroidDaemonSocketFactory(
     private val address: LocalSocketAddress =
         LocalSocketAddress(LocalSocketDaemonOtaGateway.SOCKET_NAME, LocalSocketAddress.Namespace.ABSTRACT),
     private val timeoutMillis: Int = LocalSocketDaemonOtaGateway.TIMEOUT_MS,
+    private val readTimeoutMillis: Int = timeoutMillis,
 ) : DaemonSocketFactory {
-    override fun create(): DaemonSocket = AndroidDaemonSocket(LocalSocket(LocalSocket.SOCKET_STREAM), address, timeoutMillis)
+    override fun create(): DaemonSocket =
+        AndroidDaemonSocket(LocalSocket(LocalSocket.SOCKET_STREAM), address, timeoutMillis, readTimeoutMillis)
 
     private class AndroidDaemonSocket(
         private val socket: LocalSocket,
         private val address: LocalSocketAddress,
         private val timeoutMillis: Int,
+        private val readTimeoutMillis: Int,
     ) : DaemonSocket {
         private val abortStarted = AtomicBoolean(false)
 
@@ -137,7 +141,7 @@ internal class AndroidDaemonSocketFactory(
                     }
                 },
                 close = this::abort,
-                setReadTimeout = { socket.soTimeout = timeoutMillis },
+                setReadTimeout = { socket.soTimeout = readTimeoutMillis },
             )
         }
 
@@ -161,6 +165,7 @@ internal class AndroidDaemonSocketFactory(
 
 internal class LocalSocketDaemonOtaGateway(
     private val sockets: DaemonSocketFactory = AndroidDaemonSocketFactory(),
+    private val closeReceivedDescriptor: (FileDescriptor) -> Unit = Os::close,
 ) : DaemonOtaGateway {
     override suspend fun activeRelease(): DaemonActiveResult =
         try {
@@ -239,7 +244,7 @@ internal class LocalSocketDaemonOtaGateway(
 
                 val responseHeader =
                     socketOperationWithDeadline("response-header", TIMEOUT_MS, socket::abort) {
-                        readExact(socket.input, 4)
+                        readExact(socket, 4)
                     }
                 val length =
                     ((responseHeader[0].toInt() and 0xff) shl 24) or
@@ -249,12 +254,11 @@ internal class LocalSocketDaemonOtaGateway(
                 require(length in 1..MAX_PAYLOAD_BYTES) { "Daemon OTA response length is invalid" }
                 val response =
                     socketOperationWithDeadline("response-body", TIMEOUT_MS, socket::abort) {
-                        readExact(socket.input, length)
+                        readExact(socket, length)
                     }
-                require(socket.inboundFileDescriptors().isNullOrEmpty()) { "Daemon OTA response carries descriptors" }
                 val trailing =
                     socketOperationWithDeadline("response-eof", TIMEOUT_MS, socket::abort) {
-                        socket.input.read()
+                        readWithoutDescriptors(socket) { socket.input.read() }
                     }
                 require(trailing == -1) { "Daemon OTA response has trailing bytes" }
                 exchangeCompleted = true
@@ -268,6 +272,39 @@ internal class LocalSocketDaemonOtaGateway(
                 }
             }
         }
+
+    private fun readExact(
+        socket: DaemonSocket,
+        size: Int,
+    ): ByteArray {
+        val input = socket.input
+        val bytes = ByteArray(size)
+        var offset = 0
+        while (offset < size) {
+            val read = readWithoutDescriptors(socket) { input.read(bytes, offset, size - offset) }
+            if (read < 0) throw java.io.EOFException("Daemon OTA frame disconnected")
+            if (read == 0) throw SocketTimeoutException("Daemon OTA frame made no progress")
+            offset += read
+        }
+        return bytes
+    }
+
+    private inline fun readWithoutDescriptors(
+        socket: DaemonSocket,
+        read: () -> Int,
+    ): Int {
+        val received: Array<FileDescriptor>?
+        val count =
+            try {
+                read()
+            } finally {
+                // LocalSocket exposes only the latest batch. The read worker also owns cleanup after an abort.
+                received = socket.inboundFileDescriptors()
+                received?.forEach { runCatching { closeReceivedDescriptor(it) } }
+            }
+        require(received.isNullOrEmpty()) { "Daemon OTA response carries descriptors" }
+        return count
+    }
 
     companion object {
         private const val LOG = "LocalSocketDaemonOtaGateway"
@@ -435,21 +472,6 @@ internal class LocalSocketDaemonOtaGateway(
             require(json.keys().asSequence().toSet() == setOf("response", "result"))
             require(json.getString("response") == response)
             return json
-        }
-
-        private fun readExact(
-            input: InputStream,
-            size: Int,
-        ): ByteArray {
-            val bytes = ByteArray(size)
-            var offset = 0
-            while (offset < size) {
-                val read = input.read(bytes, offset, size - offset)
-                if (read < 0) throw java.io.EOFException("Daemon OTA frame disconnected")
-                if (read == 0) throw SocketTimeoutException("Daemon OTA frame made no progress")
-                offset += read
-            }
-            return bytes
         }
     }
 }
