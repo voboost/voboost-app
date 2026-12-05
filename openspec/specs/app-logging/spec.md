@@ -30,21 +30,34 @@ Gate contract: Maps: Requirement `The app emits only closed-level bounded batche
 
 ### Requirement: App batches are acknowledged idempotently
 
-The app SHALL send a persisted batch through the fixed daemon socket after a bounded connect and kernel root-peer check, configure read timeout only after connect, and complete the framed write/ACK exchange within a three-second deadline and remove it only after an ACK carrying the exact batch ID. A timeout, reconnect, or retry SHALL retain and reuse the same batch ID. The app SHALL NOT accept an ACK for a different ID; a persistently mismatching batch SHALL be moved into a bounded quarantine so later batches stay deliverable, and the quarantine itself SHALL be bounded and remove its oldest entries. Spool enumeration, read, rewrite, and removal SHALL remain relative to a retained private-directory authority, accept only app-owned `0600` single-link regular files, and reject a symlink, hard link, changed inode, or replacement path without reading or deleting its target.
+The app SHALL send a persisted batch through the fixed daemon socket after a bounded connect and kernel root-peer check, configure read timeout only after connect, and complete the framed write/ACK exchange within a three-second deadline. It SHALL durably mark the head before attempting transmission and retry it first with the same ID and bytes after a timeout, reconnect, or restart. It SHALL remove the marked batch on an ACK carrying the exact batch ID. Existing `batch-<id>.json` files SHALL be read as persisted. The app SHALL NOT accept an ACK for a different ID; a persistently mismatching batch SHALL be moved into a bounded quarantine so later batches stay deliverable, and the quarantine itself SHALL be bounded and remove its oldest entries. Spool enumeration, read, rename, and removal SHALL remain relative to a retained private-directory authority, accept only app-owned `0600` single-link regular files, and reject a symlink, hard link, changed inode, or replacement path without reading or deleting its target.
 
 #### Scenario: Delivery is interrupted after daemon persistence
 
-- **WHEN** the app retries a batch whose first ACK was lost
-- **THEN** the daemon returns the same ACK and the canonical log contains each record once
+- **WHEN** the app retries a batch whose first ACK was lost and the spool had to discard queued data meanwhile
+- **THEN** the app retries the same ID and wire bytes first and drains the remaining backlog after acknowledgment
+
+#### Scenario: The daemon acknowledges a different batch ID
+
+- **WHEN** the daemon acknowledges a different batch ID
+- **THEN** the batch is quarantined and the app can deliver later batches
 
 #### Scenario: A spool batch pathname is substituted
 
-- **WHEN** a matching `batch-*.json` name is a symlink, hard link, or changes identity between read, ACK, rewrite, and removal
+- **WHEN** a spool batch name is a symlink, hard link, or changes identity during read, ACK, rename, or removal
 - **THEN** the app rejects the batch without following the path or deleting the substituted target
+
+# Gate: ./gradlew testUnit --tests 'ru.voboost.AppLogBatchTest.lostAckOfLegacyBatchSurvivesConcurrentOverflowAndRestart'
+
+Gate contract: Maps: Requirement `App batches are acknowledged idempotently`; Scenario `Delivery is interrupted after daemon persistence`. Preconditions: A host sender records a legacy batch and loses its ACK while a producer writes another batch under pressure. Observable result: A reopened spool sends the original bytes and ID before transmitting a later batch, and both are removed on matching ACKs. Evidence boundary: Host filesystem and spool behavior with a sender double; daemon persistence and Android peer credentials remain separate evidence.
 
 # Gate: ./gradlew testUnit --tests 'ru.voboost.AppLogBatchTest.ackQuarantinesMismatchInsteadOfBlockingDelivery'
 
-Gate contract: Maps: Requirement `App batches are acknowledged idempotently`; Scenario `Delivery is interrupted after daemon persistence`. Preconditions: The daemon persistently ACKs a different batch ID for one persisted batch. Observable result: The mismatched batch is quarantined aside, never replayed to the daemon, and later batches stay deliverable; only the exact matching batch ID permits deletion. Evidence boundary: Host sender and spool behavior only; daemon persistence and Android peer credentials remain separate evidence.
+Gate contract: Maps: Requirement `App batches are acknowledged idempotently`; Scenario `The daemon acknowledges a different batch ID`. Preconditions: The daemon ACKs a different batch ID for one persisted batch. Observable result: The mismatched batch is quarantined and never replayed. Evidence boundary: Host sender and spool behavior only; daemon persistence and Android peer credentials remain separate evidence.
+
+# Gate: ./gradlew testUnit --tests 'ru.voboost.AppLogBatchTest.overdueQuarantineKeepsLaterBatchesDeliverable'
+
+Gate contract: Maps: Requirement `App batches are acknowledged idempotently`; Scenario `The daemon acknowledges a different batch ID`. Preconditions: The host sender refuses the first batch and acknowledges the next one. Observable result: The first batch is quarantined and delivery of the next batch completes. Evidence boundary: Host spool behavior only; real socket exchange remains separate evidence.
 
 # Gate: ./gradlew testUnit --tests 'ru.voboost.AppLogBatchTest.spoolRejectsSymlinkAndHardlinkWithoutTouchingVictim'
 
@@ -52,16 +65,25 @@ Gate contract: Maps: Requirement `App batches are acknowledged idempotently`; Sc
 
 ### Requirement: The app spool remains bounded
 
-The app spool SHALL not exceed 2 MiB. Overflow SHALL discard oldest `debug`, then oldest `info`, then the oldest `error`, and SHALL add at most one nonrecursive `error` loss record for one overflow episode.
+The app’s pending spool SHALL not exceed 2 MiB. Overflow SHALL discard whole queued batches, oldest first among batches of the same maximum record severity. A queued batch containing an `error` has higher priority than an `info` or `debug` batch. The marked retry head SHALL be protected from pressure. Error loss SHALL produce one pending, nonrecursive `error` loss notice when it fits alongside the protected retry head.
+
+#### Scenario: A mixed error batch competes with a debug batch
+
+- **WHEN** the app cannot fit both a batch containing `debug` and `error` records and a batch containing only `debug`
+- **THEN** the debug-only batch is discarded and the mixed batch is delivered intact
 
 #### Scenario: Only error records remain during overflow
 
-- **WHEN** admitting another record would exceed 2 MiB and no debug or info record remains
-- **THEN** the oldest error is removed and one bounded loss record is admitted without recursively producing another loss record
+- **WHEN** admitting another error batch would exceed the quota and only error batches are eligible to discard
+- **THEN** the oldest eligible error batch is removed and one bounded loss record is admitted without recursively producing another loss record
+
+# Gate: ./gradlew testUnit --tests 'ru.voboost.AppLogBatchTest.overflowPreservesTheWholeBatchThatContainsAnError'
+
+Gate contract: Maps: Requirement `The app spool remains bounded`; Scenario `A mixed error batch competes with a debug batch`. Preconditions: A reduced spool is offered a mixed error batch and a debug-only batch that together exceed the quota. Observable result: The mixed batch is sent intact and the debug-only batch is discarded. Evidence boundary: Host spool policy only; Android filesystem durability remains platform evidence.
 
 # Gate: ./gradlew testUnit --tests 'ru.voboost.AppLogBatchTest.errorOnlyOverflowCreatesOneNonrecursiveLossRecord'
 
-Gate contract: Maps: Requirement `The app spool remains bounded`; Scenario `Only error records remain during overflow`. Preconditions: The host fixture fills a reduced spool with error-only batches and admits one more record. Observable result: The oldest error is removed, one loss record is retained, and no recursive loss record is produced. Evidence boundary: Host spool policy only; Android filesystem durability remains platform evidence.
+Gate contract: Maps: Requirement `The app spool remains bounded`; Scenario `Only error records remain during overflow`. Preconditions: The host fixture fills a reduced spool with error-only batches and continues admission after reopening it. Observable result: The oldest error batches are discarded, one loss notice is retained, and the pending bytes stay within the quota. Evidence boundary: Host spool policy only; Android filesystem durability remains platform evidence.
 
 ### Requirement: Android log connection precedes socket options
 

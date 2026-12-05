@@ -280,23 +280,6 @@ class Logger private constructor(
         directory: AppDirectoryAuthority,
         line: String,
     ) {
-        if (daemonSpool != null) {
-            val json = JSONObject(line)
-            val record =
-                AppLogRecord(
-                    json.getString("level"),
-                    // Same daemon-contract conformance as the batch worker.
-                    json.getString("source").filterNot(Char::isISOControl),
-                    json.getString("message").filterNot(Char::isISOControl),
-                    producerContext(json),
-                )
-            daemonSpool.persist(AppLogBatch.new(listOf(record)))
-            try {
-                daemonSpool.deliverPending()
-            } catch (_: Exception) {
-            }
-            return
-        }
         val canonical = canonicalRecord(JSONObject(line))
         if (consoleOutput) println(canonical)
         val bytes = (canonical + "\n").toByteArray(Charsets.UTF_8)

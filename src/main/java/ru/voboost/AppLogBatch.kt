@@ -3,6 +3,7 @@ package ru.voboost
 import android.net.LocalSocketAddress
 import org.json.JSONArray
 import org.json.JSONObject
+import org.json.JSONTokener
 import ru.voboost.ota.AndroidDaemonSocketFactory
 import ru.voboost.ota.DaemonSocketFactory
 import ru.voboost.ota.LocalSocketDaemonOtaGateway
@@ -11,6 +12,7 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
 import java.io.IOException
+import java.nio.charset.CharacterCodingException
 import java.util.UUID
 
 internal const val APP_LOG_MAX_BATCH_RECORDS = 64
@@ -110,84 +112,46 @@ internal class AppLogSpool(
     private val maximumBytes: Long = APP_LOG_MAX_SPOOL_BYTES,
     private val fileOps: AppFileOps = platformAppFileOps,
 ) {
-    private data class SpoolFile(val file: File, val identity: AppFileIdentity)
+    private data class SpoolFile(val file: File, val identity: AppFileIdentity) {
+        val id: String get() = file.name.removePrefix("batch-").substringBefore('.')
+        val retry: Boolean get() = file.name.endsWith(RETRY_SUFFIX)
+    }
 
-    private var overflowEpisodeReported = false
+    private enum class Priority { DEBUG, INFO, ERROR, LOSS_NOTICE }
+
+    private data class StoredBatch(val bytes: ByteArray, val priority: Priority)
+
+    private data class EvictionCandidate(val entry: SpoolFile?, val bytes: Long, val priority: Priority)
+
     private var mismatchEpisodeReported = false
 
     @Synchronized
     fun persist(batch: AppLogBatch): File {
-        require(directory.isDirectory || directory.mkdirs())
-        val destination = writeAtomic(batch)
-        val removedError = trimToBound()
-        if (removedError && !overflowEpisodeReported) {
-            overflowEpisodeReported = true
-            val loss =
-                writeAtomic(
-                    AppLogBatch.new(
-                        listOf(
-                            AppLogRecord(
-                                "error",
-                                "app-log-spool",
-                                "messages were discarded because the app log spool was full",
-                                mapOf("event" to "spool-overflow-loss"),
-                            ),
-                        ),
-                    ),
-                )
-            trimToBound(reportErrorLoss = false, protected = loss)
-        }
-        return destination
-    }
-
-    private fun writeAtomic(batch: AppLogBatch): File {
-        val destination = File(directory, "batch-${batch.id}.json")
+        val files = pending()
+        val destination = File(directory, batchName(batch.id))
         val bytes = batch.encoded()
-        val existing = fileOps.lstat(destination)
+        val existing = files.firstOrNull { it.id == batch.id }
         if (existing != null) {
-            AppSecureFiles.requireExactFile(
-                existing,
-                fileOps.effectiveUid(),
-                fileOps.effectiveGid(),
-                bytes.size.toLong(),
-                "Existing app log batch",
-            )
-            check(
-                AppSecureFiles.readBounded(
-                    destination,
-                    APP_LOG_MAX_BATCH_BYTES.toLong(),
-                    fileOps,
-                )!!.contentEquals(bytes),
-            ) {
-                "existing app log batch ID has different bytes"
-            }
-            return destination
+            check(read(existing).contentEquals(bytes)) { "existing app log batch ID has different bytes" }
+            return existing.file
         }
-        AppSecureFiles.writeAtomically(
-            destination,
-            bytes,
-            fileOps = fileOps,
-            expectedTarget = AppExpectedTarget(null),
-            childrenBound = AppSecureFiles.DirectoryChildrenBound.LOG_SPOOL,
-        )
+        val removedError = admit(destination, bytes, batch.records.maxOf { priority(it.level) }, files)
+        if (removedError) recordOverflow()
         return destination
     }
 
     @Synchronized
     fun deliverPending(): Int {
         var delivered = 0
-        var handled: SpoolFile? = null
         while (true) {
-            val entry = pending().firstOrNull { it != handled } ?: break
-            handled = entry
-            val batchId = entry.file.name.removePrefix("batch-").removeSuffix(".json")
+            val entry = markForRetry(pending().firstOrNull() ?: break)
+            val batch = checkedBatch(entry) ?: continue
             try {
-                val ack = sender.send(read(entry))
-                check(ack == batchId) { ACK_MISMATCH_MESSAGE }
+                val ack = sender.send(batch.bytes)
+                check(ack == entry.id) { ACK_MISMATCH_MESSAGE }
                 remove(entry)
                 mismatchEpisodeReported = false
                 delivered++
-                handled = null
             } catch (error: Exception) {
                 if (!isQuarantinable(error)) throw error
                 // A batch the daemon persistently refuses would otherwise block
@@ -205,73 +169,89 @@ internal class AppLogSpool(
                 }
             }
         }
-        if (pending().sumOf { it.identity.size } < maximumBytes) {
-            overflowEpisodeReported = false
-        }
         return delivered
     }
 
+    private fun markForRetry(entry: SpoolFile): SpoolFile =
+        withDirectory { authority ->
+            val marked =
+                if (entry.retry) {
+                    requireEntry(authority, entry)
+                    entry
+                } else {
+                    move(authority, entry, "${entry.file.name}$RETRY_SUFFIX")
+                }
+            // Sync even an existing mark in case a previous sync failed after the rename.
+            authority.sync()
+            marked
+        }
+
     /**
-     * Only the delivery protocol itself qualifies: an ACK mismatch is permanent
-     * for this batch ID, while transport failures (daemon absent, timeout) are
-     * retried on the same batch. Bound to [ACK_MISMATCH_MESSAGE] so the
-     * mismatch site and this classifier cannot drift apart.
+     * After local validation, a mismatched ACK is the only response that
+     * quarantines the batch. Transport failures leave it marked for retry.
      */
     private fun isQuarantinable(error: Exception): Boolean = error is IllegalStateException && error.message == ACK_MISMATCH_MESSAGE
 
     /**
-     * Move one permanently-rejected batch aside so delivery can continue. The
-     * quarantine is bounded: the oldest quarantined batches are removed so a
-     * persistently mismatching daemon cannot grow the spool without limit.
+     * Keep rejected batches in a bounded quarantine so delivery can continue.
      */
     private fun quarantine(entry: SpoolFile) {
-        val quarantineName = "${entry.file.name}.quarantined"
-        fileOps.openPrivateDirectory(directory).use { authority ->
-            AppSecureFiles.requireBoundPrivateDirectory(fileOps, directory, authority)
-            authority.rename(entry.file.name, quarantineName)
+        withDirectory { authority ->
+            move(authority, entry, "${batchName(entry.id)}.quarantined")
             authority.sync()
             // Sorted oldest-first: keep the newest MAX_QUARANTINED_BATCHES
             // entries and remove the older overflow.
-            quarantinedBatches(authority).dropLast(MAX_QUARANTINED_BATCHES).forEach {
-                authority.remove(it.file.name)
+            quarantinedBatches(authority).dropLast(MAX_QUARANTINED_BATCHES).forEach { candidate ->
+                AppSecureFiles.requireBoundPrivateDirectory(fileOps, directory, authority)
+                requireEntry(authority, candidate)
+                authority.remove(candidate.file.name)
             }
             authority.sync()
         }
+    }
+
+    private fun move(
+        authority: AppDirectoryAuthority,
+        entry: SpoolFile,
+        name: String,
+    ): SpoolFile {
+        requireEntry(authority, entry)
+        if (authority.lstat(name) != null) throw IOException("App log batch destination already exists")
+        authority.rename(entry.file.name, name)
+        val moved = spoolFile(authority, name)
+        if (!moved.identity.sameObject(entry.identity) || moved.identity.size != entry.identity.size ||
+            authority.lstat(entry.file.name) != null
+        ) {
+            throw IOException("App log batch identity changed during rename")
+        }
+        AppSecureFiles.requireBoundPrivateDirectory(fileOps, directory, authority)
+        return moved
+    }
+
+    private fun requireEntry(
+        authority: AppDirectoryAuthority,
+        entry: SpoolFile,
+    ) {
+        if (authority.lstat(entry.file.name) != entry.identity) throw IOException("App log batch identity changed")
     }
 
     private fun quarantinedBatches(authority: AppDirectoryAuthority): List<SpoolFile> =
         authority.listNames()
             .filter { QUARANTINED_FILE.matches(it) }
-            .mapNotNull { name ->
-                val identity = authority.lstat(name) ?: return@mapNotNull null
-                SpoolFile(File(directory, name), identity)
-            }
+            .map { spoolFile(authority, it) }
             .sortedWith(
                 compareBy({ it.identity.modifiedSeconds }, { it.identity.modifiedNanoseconds }, { it.file.name }),
             )
 
     private fun pending(): List<SpoolFile> {
         require(directory.isDirectory || directory.mkdirs())
-        val directoryAuthority = fileOps.openPrivateDirectory(directory)
-        return directoryAuthority.use { authority ->
-            AppSecureFiles.requireBoundPrivateDirectory(fileOps, directory, authority)
+        return withDirectory { authority ->
             authority.listNames()
                 .filter { it.matches(BATCH_FILE) }
-                .map { name ->
-                    val identity =
-                        authority.lstat(name)
-                            ?: throw IOException("App log batch disappeared")
-                    AppSecureFiles.requireExactFile(
-                        identity,
-                        fileOps.effectiveUid(),
-                        fileOps.effectiveGid(),
-                        null,
-                        "App log batch",
-                    )
-                    SpoolFile(File(directory, name), identity)
-                }
+                .map { spoolFile(authority, it) }
                 .sortedWith(
                     compareBy<SpoolFile>(
+                        { !it.retry },
                         { it.identity.modifiedSeconds },
                         { it.identity.modifiedNanoseconds },
                         { it.file.name },
@@ -280,87 +260,113 @@ internal class AppLogSpool(
         }
     }
 
-    private fun trimToBound(
-        reportErrorLoss: Boolean = true,
-        protected: File? = null,
+    private fun <T> withDirectory(action: (AppDirectoryAuthority) -> T): T =
+        fileOps.openPrivateDirectory(directory).use { authority ->
+            AppSecureFiles.requireBoundPrivateDirectory(fileOps, directory, authority)
+            action(authority)
+        }
+
+    private fun spoolFile(
+        authority: AppDirectoryAuthority,
+        name: String,
+    ): SpoolFile {
+        val identity = authority.lstat(name) ?: throw IOException("App log batch disappeared")
+        AppSecureFiles.requireExactFile(identity, fileOps.effectiveUid(), fileOps.effectiveGid(), null, "App log batch")
+        return SpoolFile(File(directory, name), identity)
+    }
+
+    private fun admit(
+        destination: File,
+        bytes: ByteArray,
+        priority: Priority,
+        files: List<SpoolFile>,
     ): Boolean {
-        var files = pending()
-        var total = files.sumOf { it.identity.size }
+        var total = files.sumOf { it.identity.size } + bytes.size
+        var count = files.size + 1
+        var retained = true
         var removedError = false
-        while (total > maximumBytes && files.isNotEmpty()) {
-            val removable =
-                files.filterNot {
-                    it.file == protected || (overflowEpisodeReported && batchIsLossRecord(it))
+        if (overQuota(total, count)) {
+            val queued =
+                files.mapNotNull { entry ->
+                    val stored = checkedBatch(entry)
+                    if (stored == null) {
+                        total -= entry.identity.size
+                        count--
+                    }
+                    if (stored == null || entry.retry) null else EvictionCandidate(entry, entry.identity.size, stored.priority)
                 }
-            if (removable.isEmpty()) break
-            val candidate =
-                oldestRecord(removable, "debug")
-                    ?: oldestRecord(removable, "info")
-                    ?: oldestRecord(removable, "error")
-                    ?: break
-            if (reportErrorLoss && candidate.second == "error") removedError = true
-            removeOldestRecord(candidate.first, candidate.second)
-            files = pending()
-            total = files.sumOf { it.identity.size }
+            val evictable = queued.filterNot { it.priority == Priority.LOSS_NOTICE }
+            if (total - evictable.sumOf { it.bytes } > maximumBytes && !overQuota(total - bytes.size, count - 1)) {
+                // No amount of eviction could fit the incoming batch alongside the protected files.
+                return priority == Priority.ERROR
+            }
+            val incoming = EvictionCandidate(null, bytes.size.toLong(), priority)
+            // Files arrive sorted oldest first, and equal priorities keep that order.
+            for (candidate in (evictable + incoming).sortedBy { it.priority }) {
+                if (!overQuota(total, count)) break
+                if (candidate.entry != null) remove(candidate.entry) else retained = false
+                total -= candidate.bytes
+                count--
+                removedError = removedError || candidate.priority == Priority.ERROR
+            }
+        }
+        if (retained) {
+            AppSecureFiles.writeAtomically(
+                destination,
+                bytes,
+                fileOps = fileOps,
+                expectedTarget = AppExpectedTarget(null),
+                childrenBound = AppSecureFiles.DirectoryChildrenBound.LOG_SPOOL,
+            )
         }
         return removedError
     }
 
-    private fun oldestRecord(
-        files: List<SpoolFile>,
-        level: String,
-    ): Pair<SpoolFile, String>? = files.firstOrNull { batchContainsLevel(it, level) }?.let { it to level }
+    private fun overQuota(
+        bytes: Long,
+        count: Int,
+    ): Boolean = bytes > maximumBytes || count > MAX_PENDING_BATCHES
 
-    private fun removeOldestRecord(
-        entry: SpoolFile,
-        level: String,
-    ) {
-        val document = JSONObject(read(entry).toString(Charsets.UTF_8))
-        val records = document.getJSONArray("records")
-        val replacement = JSONArray()
-        var removed = false
-        for (index in 0 until records.length()) {
-            val record = records.getJSONObject(index)
-            if (!removed && record.getString("level") == level) {
-                removed = true
-            } else {
-                replacement.put(record)
+    private fun recordOverflow() {
+        val files = pending().mapNotNull { entry -> checkedBatch(entry)?.let { entry to it.priority } }
+        if (files.any { (_, priority) -> priority == Priority.LOSS_NOTICE }) return
+        val loss =
+            AppLogBatch.new(
+                listOf(
+                    AppLogRecord(
+                        "error",
+                        "app-log-spool",
+                        "messages were discarded because the app log spool was full",
+                        mapOf("event" to "spool-overflow-loss"),
+                    ),
+                ),
+            )
+        admit(File(directory, batchName(loss.id)), loss.encoded(), Priority.LOSS_NOTICE, files.map { it.first })
+    }
+
+    private fun checkedBatch(entry: SpoolFile): StoredBatch? {
+        if (entry.identity.size <= APP_LOG_MAX_BATCH_BYTES) {
+            val bytes = read(entry)
+            try {
+                val document = bytes.decodeToString(throwOnInvalidSequence = true)
+                return StoredBatch(bytes, StoredBatchReader(document).priority(entry.id))
+            } catch (_: CharacterCodingException) {
+                // Invalid UTF-8 in the wire or an unpaired escape in a string.
+            } catch (_: InvalidStoredBatch) {
+                // The complete owned file violates the canonical wire shape.
             }
         }
-        check(removed)
-        if (replacement.length() == 0) {
-            remove(entry)
-            return
-        }
-        document.put("records", replacement)
-        AppSecureFiles.writeAtomically(
-            entry.file,
-            document.toString().toByteArray(Charsets.UTF_8),
-            fileOps = fileOps,
-            expectedTarget = AppExpectedTarget(entry.identity),
-            childrenBound = AppSecureFiles.DirectoryChildrenBound.LOG_SPOOL,
-        )
+        quarantine(entry)
+        return null
     }
 
-    private fun batchContainsLevel(
-        entry: SpoolFile,
-        level: String,
-    ): Boolean {
-        val document = JSONObject(read(entry).toString(Charsets.UTF_8))
-        val records = document.getJSONArray("records")
-        return (0 until records.length()).any {
-            records.getJSONObject(it).getString("level") == level
+    private fun priority(level: String): Priority =
+        when (level) {
+            "debug" -> Priority.DEBUG
+            "info" -> Priority.INFO
+            "error" -> Priority.ERROR
+            else -> throw IOException("Invalid app log record level")
         }
-    }
-
-    private fun batchIsLossRecord(entry: SpoolFile): Boolean {
-        val document = JSONObject(read(entry).toString(Charsets.UTF_8))
-        val records = document.getJSONArray("records")
-        return (0 until records.length()).any { index ->
-            records.getJSONObject(index).optJSONObject("fields")
-                ?.optString("event") == "spool-overflow-loss"
-        }
-    }
 
     private fun read(entry: SpoolFile): ByteArray {
         check(fileOps.lstat(entry.file) == entry.identity) { "app log batch identity changed" }
@@ -380,11 +386,189 @@ internal class AppLogSpool(
         )
     }
 
+    private class InvalidStoredBatch : Exception()
+
+    /** Checks the wire shape and string bounds. Validation after normalization and redaction stays daemon-owned. */
+    private class StoredBatchReader(private val document: String) {
+        private var offset = 0
+
+        fun priority(id: String): Priority {
+            var highest = Priority.DEBUG
+            struct(BATCH_KEYS, BATCH_KEYS.size) { field ->
+                when (field) {
+                    0 -> expect('1')
+                    1 -> validate(string() == id)
+                    2 -> {
+                        expect('[')
+                        var count = 0
+                        elements(']') {
+                            validate(++count <= APP_LOG_MAX_BATCH_RECORDS)
+                            highest = maxOf(highest, record())
+                        }
+                        validate(count > 0)
+                    }
+                }
+            }
+            validate(peek() == null)
+            return highest
+        }
+
+        private fun record(): Priority {
+            var priority = Priority.DEBUG
+            var lossNotice = false
+            struct(RECORD_KEYS, 3) { field ->
+                when (field) {
+                    0 -> priority = level()
+                    1 -> validate(validText(string(), 64, allowEmpty = false))
+                    2 -> validate(validText(string(), 8 * 1024, allowLines = true))
+                    3 -> {
+                        val fields = mutableMapOf<String, String>()
+                        expect('{')
+                        elements('}') {
+                            val key = string()
+                            expect(':')
+                            fields[key] = string()
+                        }
+                        validate(fields.size <= 32)
+                        validate(fields.all { (key, value) -> validText(key, 64, allowEmpty = false) && validText(value, 1024) })
+                        lossNotice = fields["event"] == "spool-overflow-loss"
+                    }
+                }
+            }
+            return if (lossNotice) Priority.LOSS_NOTICE else priority
+        }
+
+        private fun level(): Priority {
+            val label = stringLevel()
+            return when (label) {
+                "debug" -> Priority.DEBUG
+                "info" -> Priority.INFO
+                "error" -> Priority.ERROR
+                else -> throw InvalidStoredBatch()
+            }
+        }
+
+        private fun stringLevel(): String {
+            if (!take('{')) return string()
+            // serde_json also accepts a unit enum variant as a single-entry object.
+            val name = string()
+            expect(':')
+            expect('n')
+            "ull".forEach(::expectUnspaced)
+            expect('}')
+            return name
+        }
+
+        private fun validText(
+            text: String,
+            maximumBytes: Int,
+            allowEmpty: Boolean = true,
+            allowLines: Boolean = false,
+        ): Boolean =
+            (allowEmpty || text.isNotEmpty()) && text.toByteArray(Charsets.UTF_8).size <= maximumBytes &&
+                text.none { it.isISOControl() && !(allowLines && (it == '\n' || it == '\t')) }
+
+        private inline fun struct(
+            names: List<String>,
+            required: Int,
+            member: (Int) -> Unit,
+        ) {
+            // serde_json accepts structs as named objects or ordered arrays.
+            if (take('{')) {
+                val seen = BooleanArray(names.size)
+                elements('}') {
+                    val index = names.indexOf(string())
+                    validate(index >= 0 && !seen[index])
+                    seen[index] = true
+                    expect(':')
+                    member(index)
+                }
+                validate((0 until required).all { seen[it] })
+            } else {
+                expect('[')
+                var index = 0
+                elements(']') {
+                    validate(index < names.size)
+                    member(index++)
+                }
+                validate(index >= required)
+            }
+        }
+
+        private inline fun elements(
+            end: Char,
+            element: () -> Unit,
+        ) {
+            if (take(end)) return
+            do {
+                element()
+                if (take(end)) return
+            } while (take(','))
+            throw InvalidStoredBatch()
+        }
+
+        private fun string(): String {
+            expect('"')
+            val start = offset - 1
+            var escaped = false
+            while (offset < document.length) {
+                val char = document[offset++]
+                when {
+                    char == '"' -> {
+                        if (!escaped) return document.substring(start + 1, offset - 1)
+                        val decoded = JSONTokener(document.substring(start, offset)).nextValue() as String
+                        decoded.encodeToByteArray(throwOnInvalidSequence = true)
+                        return decoded
+                    }
+                    char == '\\' -> {
+                        escaped = true
+                        val escape = document.getOrNull(offset++) ?: throw InvalidStoredBatch()
+                        if (escape == 'u') {
+                            repeat(4) { validate(document.getOrNull(offset++) in HEX_DIGITS) }
+                        } else {
+                            validate(escape in "\"\\/bfnrt")
+                        }
+                    }
+                    else -> validate(char >= ' ')
+                }
+            }
+            throw InvalidStoredBatch()
+        }
+
+        private fun peek(): Char? {
+            while (document.getOrNull(offset) in JSON_WHITESPACE) offset++
+            return document.getOrNull(offset)
+        }
+
+        private fun take(expected: Char): Boolean = (peek() == expected).also { if (it) offset++ }
+
+        private fun expect(expected: Char) = validate(take(expected))
+
+        private fun expectUnspaced(expected: Char) = validate(document.getOrNull(offset++) == expected)
+
+        private fun validate(valid: Boolean) {
+            if (!valid) throw InvalidStoredBatch()
+        }
+
+        private companion object {
+            val BATCH_KEYS = listOf("schemaVersion", "batchId", "records")
+            val RECORD_KEYS = listOf("level", "component", "message", "fields")
+            val JSON_WHITESPACE = setOf(' ', '\t', '\n', '\r')
+            val HEX_DIGITS = ('0'..'9').toSet() + ('a'..'f') + ('A'..'F')
+        }
+    }
+
     private companion object {
-        val BATCH_FILE = Regex("batch-[0-9a-f]{32}\\.json")
+        const val RETRY_SUFFIX = ".retry"
+        val BATCH_FILE = Regex("batch-[0-9a-f]{32}\\.json(?:\\.retry)?")
         val QUARANTINED_FILE = Regex("batch-[0-9a-f]{32}\\.json\\.quarantined")
         const val MAX_QUARANTINED_BATCHES = 8
+
+        // Leave room for quarantine and one atomic-write temporary file.
+        val MAX_PENDING_BATCHES = AppSecureFiles.DirectoryChildrenBound.LOG_SPOOL.maximum - MAX_QUARANTINED_BATCHES - 1
         const val ACK_MISMATCH_MESSAGE = "daemon ACK batch ID mismatch"
+
+        fun batchName(id: String): String = "batch-$id.json"
     }
 }
 
