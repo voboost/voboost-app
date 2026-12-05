@@ -66,6 +66,17 @@ class LocalSocketClusterGatewayTest {
         }
 
     @Test
+    fun aTransportDisconnectRetriesTheTakeWithoutTreatingItAsAnEmptyReply() =
+        runTest {
+            val replies = ArrayDeque(listOf(ReplySocket(disconnected = true), ReplySocket()))
+            val gateway = LocalSocketClusterGateway(Mockito.mock(Context::class.java), DaemonSocketFactory { replies.removeFirst() })
+            val courier = ClusterCourier(gateway, ClusterTransport { throw AssertionError("No lease was granted") })
+
+            assertEquals(ClusterDeliveryResult.COMPLETE, courier.run())
+            assertTrue(replies.isEmpty())
+        }
+
+    @Test
     fun rejectsWritableDescriptorFlags() {
         requireReadOnlyDescriptorFlags("pos:\t0\nflags:\t0100000\nmnt_id:\t1\n".toByteArray())
         for (text in listOf(
@@ -88,12 +99,14 @@ class LocalSocketClusterGatewayTest {
         private val extra: String = "",
         private val echoId: Boolean = true,
         private val readDelayMillis: Long = 0,
+        private val disconnected: Boolean = false,
     ) : DaemonSocket {
         override val output = ByteArrayOutputStream()
         private var response: InputStream? = null
         override val input: InputStream
             get() =
                 response ?: run {
+                    if (disconnected) return@run ByteArrayInputStream(byteArrayOf())
                     if (readDelayMillis > 0) Thread.sleep(readDelayMillis)
                     val request = JSONObject(output.toByteArray().drop(4).toByteArray().toString(Charsets.US_ASCII))
                     val id = if (echoId) request.getString("requestId") else "0".repeat(64)

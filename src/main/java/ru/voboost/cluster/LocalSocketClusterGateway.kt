@@ -15,15 +15,19 @@ import ru.voboost.ota.DaemonSocketFactory
 import ru.voboost.ota.LocalSocketDaemonOtaGateway
 import ru.voboost.ota.socketOperationWithDeadline
 import ru.voboost.platformAppFileOps
+import java.io.EOFException
 import java.io.File
 import java.io.FileDescriptor
+import java.io.IOException
 import java.security.MessageDigest
 import kotlin.coroutines.coroutineContext
+
+private const val RESPONSE_TIMEOUT_MILLIS = 8_000
 
 /** Cluster operations extend the exact credential socket without weakening OTA parsing. */
 internal class LocalSocketClusterGateway(
     private val context: Context,
-    private val sockets: DaemonSocketFactory = AndroidDaemonSocketFactory(),
+    private val sockets: DaemonSocketFactory = AndroidDaemonSocketFactory(readTimeoutMillis = RESPONSE_TIMEOUT_MILLIS),
 ) : ClusterGateway {
     override suspend fun signPwChallenge(challenge: ByteArray): ByteArray? {
         val received = mutableListOf<FileDescriptor>()
@@ -82,7 +86,11 @@ internal class LocalSocketClusterGateway(
         } catch (failure: Exception) {
             coroutineContext.ensureActive()
             reportFailure("take.$stage", failure)
-            ClusterTakeResult.Unavailable
+            if (stage.startsWith("exchange.") && failure is IOException) {
+                ClusterTakeResult.TransportUnavailable
+            } else {
+                ClusterTakeResult.Unavailable
+            }
         } finally {
             retained.asReversed().forEach { runCatching { it.close() } }
             received.asReversed().forEach { runCatching { Os.close(it) } }
@@ -107,7 +115,7 @@ internal class LocalSocketClusterGateway(
                     } else {
                         stage = "receipt"
                         val directory = File(context.noBackupFilesDir, "cluster-receipts")
-                        val target = File(directory, "receipt.vbc")
+                        val target = File(directory, "$requestId.vbc")
                         AppSecureFiles.writeAtomically(target, receipt)
                         platformAppFileOps.openPrivateDirectory(directory).use { root ->
                             AppSecureFiles.requireBoundPrivateDirectory(platformAppFileOps, directory, root)
@@ -183,7 +191,8 @@ internal class LocalSocketClusterGateway(
                 action: () -> T,
             ): T {
                 progress(name)
-                return socketOperationWithDeadline("cluster-local-$name", if (name == "read") 8_000 else 2_000, socket::abort, action)
+                val timeout = if (name == "read") RESPONSE_TIMEOUT_MILLIS else 2_000
+                return socketOperationWithDeadline("cluster-local-$name", timeout, socket::abort, action)
             }
 
             fun collect() {
@@ -197,6 +206,7 @@ internal class LocalSocketClusterGateway(
                 while (offset < size) {
                     val count = bounded("read") { socket.input.read(bytes, offset, size - offset) }
                     collect()
+                    if (count < 0) throw EOFException("Cluster daemon closed before the reply was complete")
                     require(count > 0)
                     offset += count
                 }

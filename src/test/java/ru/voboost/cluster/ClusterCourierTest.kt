@@ -1,12 +1,49 @@
 package ru.voboost.cluster
 
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ClusterCourierTest {
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun deliversAfterBriefMailboxContention() =
+        runTest {
+            val lease = testLease()
+            val results = mutableListOf<ClusterTransportOutcome>()
+            var takes = 0
+            var transfers = 0
+            val gateway =
+                object : ClusterGateway {
+                    override suspend fun take(): ClusterTakeResult =
+                        when (takes++) {
+                            0, 1 -> ClusterTakeResult.Busy
+                            2 -> ClusterTakeResult.Ready(lease)
+                            else -> ClusterTakeResult.Empty
+                        }
+
+                    override suspend fun result(
+                        lease: ClusterLease,
+                        outcome: ClusterTransportOutcome,
+                        receipt: ByteArray?,
+                    ): Boolean = results.add(outcome)
+                }
+            val transport =
+                ClusterTransport {
+                    transfers++
+                    byteArrayOf(8, 9)
+                }
+
+            assertEquals(ClusterDeliveryResult.COMPLETE, ClusterCourier(gateway, transport).run())
+            assertEquals(1, transfers)
+            assertEquals(listOf(ClusterTransportOutcome.DELIVERED), results)
+            assertTrue(testScheduler.currentTime in 1L..2_000L)
+        }
+
     @Test fun tlsFailureCategoryReportsTypesWithoutExceptionContents() {
         val handshake = javax.net.ssl.SSLHandshakeException("private-payload")
         handshake.initCause(java.security.cert.CertificateExpiredException("private-certificate"))
@@ -187,6 +224,6 @@ class ClusterCourierTest {
             takes = 0
             accepts = false
             assertEquals(ClusterDeliveryResult.RETRY, courier.run())
-            assertEquals(1, takes)
+            assertEquals(4, takes)
         }
 }

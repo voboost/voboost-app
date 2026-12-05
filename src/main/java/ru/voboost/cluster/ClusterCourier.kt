@@ -2,6 +2,7 @@ package ru.voboost.cluster
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -12,19 +13,21 @@ import kotlin.coroutines.coroutineContext
 /** Transfers root-approved bytes only; receipts acquire authority in the daemon. */
 internal class ClusterCourier(private val gateway: ClusterGateway, private val transport: ClusterTransport) {
     suspend fun run(): ClusterDeliveryResult {
+        var resultUnconfirmed = false
         repeat(4) {
             coroutineContext.ensureActive()
-            when (val taken = gateway.take()) {
+            when (val taken = take()) {
                 ClusterTakeResult.Empty -> {
+                    if (resultUnconfirmed) return ClusterDeliveryResult.RETRY
                     deliveryLog.recovered()
                     return ClusterDeliveryResult.COMPLETE
                 }
                 ClusterTakeResult.Busy -> return ClusterDeliveryResult.RETRY
                 ClusterTakeResult.SetupRequired -> {
                     deliveryLog.waiting("setup-required")
-                    return ClusterDeliveryResult.COMPLETE
+                    return if (resultUnconfirmed) ClusterDeliveryResult.RETRY else ClusterDeliveryResult.COMPLETE
                 }
-                ClusterTakeResult.Unavailable -> {
+                ClusterTakeResult.Unavailable, ClusterTakeResult.TransportUnavailable -> {
                     deliveryLog.waiting("daemon-unavailable")
                     return ClusterDeliveryResult.RETRY
                 }
@@ -56,9 +59,10 @@ internal class ClusterCourier(private val gateway: ClusterGateway, private val t
                                     return ClusterDeliveryResult.RETRY
                                 }
                             deliveredReceipt = receipt
-                            deliveryLog.recovered()
                             require(receipt.size in 1..CLUSTER_MAX_DOCUMENT_BYTES)
-                            if (!gateway.result(lease, ClusterTransportOutcome.DELIVERED, receipt)) return ClusterDeliveryResult.RETRY
+                            // A new selection can supersede this lease while QNX is processing it.
+                            resultUnconfirmed = !gateway.result(lease, ClusterTransportOutcome.DELIVERED, receipt)
+                            if (!resultUnconfirmed) deliveryLog.recovered()
                         } catch (cancelled: CancellationException) {
                             settleCancelled(lease, deliveredReceipt, cancelled)
                             throw cancelled
@@ -67,6 +71,15 @@ internal class ClusterCourier(private val gateway: ClusterGateway, private val t
             }
         }
         return ClusterDeliveryResult.RETRY
+    }
+
+    private suspend fun take(): ClusterTakeResult {
+        for (waitMs in localRetryDelaysMs) {
+            val result = gateway.take()
+            if (result != ClusterTakeResult.Busy && result != ClusterTakeResult.TransportUnavailable) return result
+            delay(waitMs)
+        }
+        return gateway.take()
     }
 
     private suspend fun settleCancelled(
@@ -91,6 +104,7 @@ internal class ClusterCourier(private val gateway: ClusterGateway, private val t
 
     private companion object {
         val deliveryLog = LogEpisode { Logger.debug("ClusterCourier", it) }
+        val localRetryDelaysMs = longArrayOf(250, 750)
     }
 }
 

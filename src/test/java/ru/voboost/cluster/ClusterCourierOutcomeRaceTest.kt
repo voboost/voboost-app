@@ -11,6 +11,45 @@ import org.junit.Test
 /** Delivery result failures must preserve retry and release every acquired lease. */
 class ClusterCourierOutcomeRaceTest {
     @Test
+    fun aSupersededResultAndDisconnectedTakeStillDeliverTheNewChoiceInTheSameRun() =
+        runTest {
+            val previous = testLease()
+            val current = testLease()
+            val transferred = mutableListOf<ClusterLease>()
+            var takes = 0
+            val gateway =
+                object : ClusterGateway {
+                    override suspend fun take(): ClusterTakeResult =
+                        when (takes++) {
+                            0 -> ClusterTakeResult.Ready(previous)
+                            1 -> ClusterTakeResult.TransportUnavailable
+                            2 -> ClusterTakeResult.Ready(current)
+                            else -> ClusterTakeResult.Empty
+                        }
+
+                    override suspend fun result(
+                        lease: ClusterLease,
+                        outcome: ClusterTransportOutcome,
+                        receipt: ByteArray?,
+                    ): Boolean {
+                        assertEquals(ClusterTransportOutcome.DELIVERED, outcome)
+                        assertArrayEquals(byteArrayOf(7), receipt)
+                        return lease === current
+                    }
+                }
+            val transport = ClusterTransport { lease ->
+                transferred += lease
+                byteArrayOf(7)
+            }
+
+            assertEquals(ClusterDeliveryResult.COMPLETE, ClusterCourier(gateway, transport).run())
+            assertEquals(listOf(previous, current), transferred)
+            assertEquals(4, takes)
+            (previous.files + previous.credentials + current.files + current.credentials)
+                .forEach { assertEquals(1, (it as BytesSource).closes) }
+        }
+
+    @Test
     fun aBrokenResultChannelFailsLoudInsteadOfInventingDeliveredOutcome() =
         runTest {
             val lease = testLease()
@@ -52,7 +91,7 @@ class ClusterCourierOutcomeRaceTest {
         }
 
     @Test
-    fun aRejectedResultRetriesWithFreshResourcesOnTheNextRun() =
+    fun anEmptyMailboxDoesNotConfirmARejectedResult() =
         runTest {
             val firstLease = testLease()
             val secondLease = testLease()
@@ -91,7 +130,7 @@ class ClusterCourierOutcomeRaceTest {
                 }
             val courier = ClusterCourier(gateway, transport)
             assertEquals(ClusterDeliveryResult.RETRY, courier.run())
-            assertEquals(1, takes)
+            assertEquals(2, takes)
             assertEquals(1, results)
             (firstLease.files + firstLease.credentials).forEach { assertEquals(1, (it as BytesSource).closes) }
 
@@ -178,6 +217,8 @@ class ClusterCourierOutcomeRaceTest {
                     ClusterTakeResult.Empty to ClusterDeliveryResult.COMPLETE,
                     ClusterTakeResult.SetupRequired to ClusterDeliveryResult.COMPLETE,
                     ClusterTakeResult.Busy to ClusterDeliveryResult.RETRY,
+                    ClusterTakeResult.Unavailable to ClusterDeliveryResult.RETRY,
+                    ClusterTakeResult.TransportUnavailable to ClusterDeliveryResult.RETRY,
                 )
             for ((status, result) in statuses) {
                 var takes = 0
@@ -196,7 +237,7 @@ class ClusterCourierOutcomeRaceTest {
                     }
                 val transport = ClusterTransport { throw AssertionError("A lease-free status must not deliver") }
                 assertEquals(result, ClusterCourier(gateway, transport).run())
-                assertEquals(1, takes)
+                assertEquals(if (status == ClusterTakeResult.Busy || status == ClusterTakeResult.TransportUnavailable) 3 else 1, takes)
             }
         }
 }

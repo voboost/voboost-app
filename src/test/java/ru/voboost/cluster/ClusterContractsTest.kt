@@ -112,8 +112,7 @@ class ClusterContractsTest {
         assertTrue(ClusterContracts.resultResponse(fixture("result-recorded.json"), id))
     }
 
-    @Test
-    fun resourcePairsAreTransportedWithTheCompleteClusterGeneration() {
+    @Test fun resourcePairsAreTransportedWithTheCompleteClusterGeneration() {
         val files =
             listOf(
                 "{\"role\":\"qnx-resource-pack\",\"file\":\"qnx-resource-i18n-ru-a9-light.kzb\"," +
@@ -127,11 +126,8 @@ class ClusterContractsTest {
         val network = ClusterContracts.networkHeader(metadata.files).toString(Charsets.US_ASCII)
         assertTrue(network.contains("qnx-resource-pack"))
         assertTrue(network.contains("qnx-resource-ledger"))
-        assertTrue(
-            runCatching {
-                ClusterContracts.takeResponse(frame.replace("qnx-resource-pack", "unknown-role").toByteArray(), testId)
-            }.isFailure,
-        )
+        val unknownRole = frame.replace("qnx-resource-pack", "unknown-role").toByteArray()
+        assertTrue(runCatching { ClusterContracts.takeResponse(unknownRole, testId) }.isFailure)
     }
 
     private fun ready(): String =

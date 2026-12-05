@@ -54,6 +54,8 @@ internal sealed interface ClusterTakeResult {
 
     data object Unavailable : ClusterTakeResult
 
+    data object TransportUnavailable : ClusterTakeResult
+
     data class Ready(val lease: ClusterLease) : ClusterTakeResult
 }
 
