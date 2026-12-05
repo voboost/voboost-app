@@ -27,7 +27,7 @@ Gate contract: Maps: Requirement `The APK exposes only its explicit system bound
 
 Periodic checks SHALL use one persisted JobScheduler job requiring network access. Application start, boot and package replacement SHALL schedule the same fixed job identity so a fresh install receives its first bounded check without waiting for a reboot. Daemon absence, transport failure and every malformed input SHALL fail closed without network beyond the bound, package, or root mutation.
 
-Every asynchronous start SHALL invoke `jobFinished` exactly once from one catch/finally lifecycle. Normal no-update/accepted/pending/self-update completion SHALL not retry; malformed transaction state, store failure, daemon IPC exception, transport failure and coroutine cancellation SHALL retry. Synchronous disabled execution SHALL return `false` without calling `jobFinished`.
+Every asynchronous start SHALL dispatch runner construction and execution off the JobScheduler callback thread and invoke `jobFinished` exactly once through completion of its own job. Normal no-update/accepted/pending/self-update completion SHALL not retry; malformed transaction state, store failure, daemon IPC exception, transport failure and coroutine cancellation SHALL retry. Synchronous disabled execution SHALL return `false` without calling `jobFinished`.
 
 #### Scenario: Android replaces the package
 

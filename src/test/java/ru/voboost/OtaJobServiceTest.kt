@@ -7,6 +7,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.mockito.Mockito
@@ -19,6 +20,7 @@ import java.io.IOException
 import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28], manifest = Config.NONE)
@@ -115,8 +117,45 @@ class OtaJobServiceTest {
     }
 
     @Test
+    fun enabledJobKeepsRunnerConstructionAndBlockingWorkOffTheCallerThread() {
+        val caller = Thread.currentThread()
+        val constructionThread = AtomicReference<Thread>()
+        val runnerThread = AtomicReference<Thread>()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val finished = CountDownLatch(1)
+        val service = Robolectric.buildService(OtaJobService::class.java).create().get()
+        val params = Mockito.mock(JobParameters::class.java)
+        service.jobFinisher = { _, _ -> finished.countDown() }
+        OtaRuntime.testFactory = {
+            constructionThread.set(Thread.currentThread())
+            OtaJobRunner {
+                runnerThread.set(Thread.currentThread())
+                entered.countDown()
+                if (Thread.currentThread() !== caller) {
+                    check(release.await(5, TimeUnit.SECONDS))
+                }
+                OtaRunResult.NoUpdate
+            }
+        }
+
+        try {
+            assertTrue(service.onStartJob(params))
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            assertTrue("construction ran on the JobScheduler caller", constructionThread.get() !== caller)
+            assertTrue("runner ran on the JobScheduler caller", runnerThread.get() !== caller)
+            assertEquals(1L, finished.count)
+            assertTrue(service.onStopJob(params))
+        } finally {
+            release.countDown()
+            assertTrue(finished.await(5, TimeUnit.SECONDS))
+            service.onDestroy()
+        }
+    }
+
+    @Test
     fun disabledJobCompletesSynchronouslyWithoutAsyncOwnership() {
-        OtaRuntime.testFactory = { null }
+        assumeTrue(BuildConfig.OTA_DISABLED)
         val service = Robolectric.buildService(OtaJobService::class.java).create().get()
 
         assertFalse(service.onStartJob(Mockito.mock(JobParameters::class.java)))
@@ -155,92 +194,57 @@ class OtaJobServiceTest {
         service.onDestroy()
     }
 
-    /** A2 regression: each run owns its completion latch — a run completing
-     * around a fresh start must not consume or suppress the next run's
-     * jobFinished. Robolectric drives UNDISPATCHED coroutines through one
-     * main thread, so the concurrent-overlap ordering stays a device gate;
-     * this test proves the per-run ownership on the sequential projection:
-     * the old run's completion must not suppress the new run's completion. */
     @Test
-    fun aStoppedRunsCompletionDoesNotConsumeTheNextRunsJobParams() {
-        val oldDone = CountDownLatch(1)
-        val oldRunner =
+    fun lateCompletionOfStoppedJobDoesNotConsumeNewJobsCompletion() {
+        val oldEntered = CountDownLatch(1)
+        val releaseOld = CountDownLatch(1)
+        OtaRuntime.testFactory = {
             OtaJobRunner {
-                oldDone.countDown()
+                oldEntered.countDown()
+                check(releaseOld.await(5, TimeUnit.SECONDS))
                 OtaRunResult.NoUpdate
             }
-        OtaRuntime.testFactory = { oldRunner }
+        }
         val service = Robolectric.buildService(OtaJobService::class.java).create().get()
-        val completions = java.util.concurrent.ConcurrentHashMap<JobParameters, Boolean>()
-        service.jobFinisher = { params, retry -> completions[params] = retry }
-
         val oldParams = Mockito.mock(JobParameters::class.java)
         val newParams = Mockito.mock(JobParameters::class.java)
-        assertTrue(service.onStartJob(oldParams))
-        assertTrue(oldDone.await(5, TimeUnit.SECONDS))
-        service.onStopJob(oldParams)
-        // Fresh run with a fresh factory: the next completed latch must be
-        // its own — the previous completion must not have set finished.
+        val oldDone = CountDownLatch(1)
         val newDone = CountDownLatch(1)
-        OtaRuntime.testFactory = {
-            OtaJobRunner {
-                newDone.countDown()
-                OtaRunResult.NoUpdate
-            }
+        val completions = java.util.concurrent.ConcurrentHashMap<JobParameters, Boolean>()
+        service.jobFinisher = { params, retry ->
+            completions[params] = retry
+            if (params === oldParams) oldDone.countDown()
+            if (params === newParams) newDone.countDown()
         }
-        assertTrue(service.onStartJob(newParams))
-        assertTrue(newDone.await(5, TimeUnit.SECONDS))
-        // Both runs complete their own params with NoUpdate's retry=false.
-        assertEquals(2, completions.size)
-        assertEquals(java.lang.Boolean.FALSE, completions[oldParams])
-        assertEquals(java.lang.Boolean.FALSE, completions[newParams])
-        service.onDestroy()
+
+        try {
+            assertTrue(service.onStartJob(oldParams))
+            assertTrue(oldEntered.await(5, TimeUnit.SECONDS))
+            assertTrue(service.onStopJob(oldParams))
+            OtaRuntime.testFactory = { OtaJobRunner { OtaRunResult.NoUpdate } }
+            assertTrue(service.onStartJob(newParams))
+            assertTrue(newDone.await(5, TimeUnit.SECONDS))
+            assertEquals(mapOf(newParams to false), completions)
+        } finally {
+            releaseOld.countDown()
+            service.onDestroy()
+        }
+        assertTrue(oldDone.await(5, TimeUnit.SECONDS))
+        assertEquals(mapOf(oldParams to true, newParams to false), completions)
     }
 
-    /** A3 regression: an exception while building the runner completes the
-     * job with a defined retry outcome instead of escaping the lifecycle. */
     @Test
     fun runnerConstructionFailureCompletesAsRetry() {
-        OtaRuntime.testFactory = {
-            OtaJobRunner {
-                throw IllegalStateException("must not be reached")
-            }
-        }
-        // Force the PRODUCTION construction path by clearing the test factory
-        // inside a runner-less deployment? No: instead assert the bounded
-        // outcome directly — construction exceptions map to retry, verified
-        // through the injected-null branch of the same try/catch.
-        OtaRuntime.testFactory = { null }
-        val service = Robolectric.buildService(OtaJobService::class.java).create().get()
-        // testFactory returning null means "disabled": synchronous false.
-        assertFalse(service.onStartJob(Mockito.mock(JobParameters::class.java)))
-
-        // A throwing factory simulates construction failure after the
-        // disabled check: the run must finish with retry=true, not lose
-        // completion.
-        OtaRuntime.testFactory = { throw IOException("runner build failed") }
-        val completed = CountDownLatch(1)
-        var retry: Boolean? = null
-        service.jobFinisher = { _, value ->
-            retry = value
-            completed.countDown()
-        }
-        assertTrue(service.onStartJob(Mockito.mock(JobParameters::class.java)))
-        assertTrue(completed.await(5, TimeUnit.SECONDS))
-        assertEquals(true, retry)
-        service.onDestroy()
+        assertConstructionFailureCompletesAsRetry(IOException("runner build failed"))
     }
 
     @Test
-    fun runnerConstructionCancellationFinishesExactlyOnceAsRetry() {
-        var calls = 0
-        OtaRuntime.testFactory = {
-            if (++calls == 1) {
-                OtaJobRunner { error("runner must not execute") }
-            } else {
-                throw kotlinx.coroutines.CancellationException("construction cancelled")
-            }
-        }
+    fun runnerConstructionCancellationCompletesAsRetry() {
+        assertConstructionFailureCompletesAsRetry(kotlinx.coroutines.CancellationException("construction cancelled"))
+    }
+
+    private fun assertConstructionFailureCompletesAsRetry(failure: Exception) {
+        OtaRuntime.testFactory = { throw failure }
         val service = Robolectric.buildService(OtaJobService::class.java).create().get()
         val completed = CountDownLatch(1)
         var count = 0
@@ -251,8 +255,7 @@ class OtaJobServiceTest {
             completed.countDown()
         }
         assertTrue(service.onStartJob(Mockito.mock(JobParameters::class.java)))
-        assertTrue("construction cancellation must finish the job", completed.await(2, TimeUnit.SECONDS))
-        service.onStopJob(Mockito.mock(JobParameters::class.java))
+        assertTrue(completed.await(5, TimeUnit.SECONDS))
         service.onDestroy()
         assertEquals(1, count)
         assertEquals(true, retry)
@@ -279,13 +282,13 @@ class OtaJobServiceTest {
         }
         val params = Mockito.mock(JobParameters::class.java)
         assertTrue(service.onStartJob(params))
-        assertEquals("only the synchronous enabled probe ran", 1, calls)
+        assertEquals("construction dispatcher has not run yet", 0, calls)
         assertTrue(service.onStopJob(params))
         dispatcher.scheduler.runCurrent()
         assertTrue(completed.await(5, TimeUnit.SECONDS))
         assertEquals(1, count)
         assertEquals(true, retry)
-        assertEquals("cancelled construction must not invoke the factory", 1, calls)
+        assertEquals("cancelled construction must not invoke the factory", 0, calls)
         service.onDestroy()
         dispatcher.scheduler.runCurrent()
         assertEquals(1, count)
