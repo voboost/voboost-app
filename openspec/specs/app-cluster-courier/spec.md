@@ -66,29 +66,51 @@ Gate contract: Maps: Requirement `Cluster transport uses the paired mutual TLS i
 
 ### Requirement: Cluster jobs are independent and bounded
 
-Cluster repair SHALL use an independent persisted fifteen-minute JobScheduler job and a coalesced one-shot wake job even when OTA discovery is disabled. Application start, boot and package replacement SHALL restore repair scheduling. The private explicit ru.voboost.CLUSTER_DELIVERY_WAKE receiver SHALL only schedule work and ignore extras. Each asynchronous run SHALL finish exactly once, exclude concurrent cluster delivery, cancel retained resources when stopped, and request bounded scheduler retry after unavailable transport or exhausted mailbox progress. A run SHALL remain within thirty seconds without a resident foreground loop.
+Cluster repair SHALL use an independent persisted fifteen-minute JobScheduler job and a coalesced one-shot wake job even when OTA discovery is disabled. Application start, boot and package replacement SHALL restore repair scheduling. The private explicit ru.voboost.CLUSTER_DELIVERY_WAKE receiver SHALL only schedule work and ignore extras. An asynchronous run SHALL exclude concurrent cluster delivery and report normal completion exactly once while it owns its Android job ID. A platform stop SHALL cancel the run for that job ID and request retry through the stop acknowledgment. A superseded run SHALL be cancelled without reporting completion to JobScheduler. A pending wake SHALL wait for delivery teardown and any queued framework completion before replacing a retry schedule. Unavailable transport or exhausted mailbox progress SHALL request bounded scheduler retry. A run SHALL remain within thirty seconds without a resident foreground loop.
 
 #### Scenario: Wake and boot restore delivery
 
 - **WHEN** explicit wake, boot or package replacement is received while OTA discovery is disabled
 - **THEN** cluster work remains scheduled under fixed job identities without creating a resident service
 
-#### Scenario: A bounded job finishes or is stopped
+#### Scenario: A bounded job finishes
 
-- **WHEN** the runner succeeds, requests retry, throws or is cancelled
+- **WHEN** the runner succeeds, requests retry, throws or times out while still owning the job
 - **THEN** the job completes exactly once with the matching retry decision
+
+#### Scenario: A job is stopped or superseded
+
+- **WHEN** Android stops a job by its ID or a new invocation takes over the same ID
+- **THEN** the previous run is cancelled and never reports completion for that invocation
+- **AND** an Android stop requests retry through its return value
 
 # Gate: ./gradlew testUnit --tests ru.voboost.ClusterSchedulerTest.wakeAndBootScheduleIndependentCoalescedJobs
 
 Gate contract: Maps: Requirement `Cluster jobs are independent and bounded`; Scenario `Wake and boot restore delivery`. Preconditions: Robolectric invokes the production scheduler and receivers. Observable result: Fixed persisted repair and one-shot job identities survive repeated wakes independent of OTA configuration. Evidence boundary: Host Android scheduler shadow only; OEM background delivery is not observed.
 
-# Gate: ./gradlew testUnit --tests ru.voboost.ClusterJobServiceTest.asyncOutcomesFinishOnceAndCancellationRetries
+# Gate: ./gradlew testUnit --tests ru.voboost.ClusterJobServiceTest.asyncOutcomesFinishOnceWithTheExpectedRetryDecision
 
-Gate contract: Maps: Requirement `Cluster jobs are independent and bounded`; Scenario `A bounded job finishes or is stopped`. Preconditions: Robolectric runs injected success, retry, throwing and cancelled runners. Observable result: Each asynchronous start finishes exactly once with its expected retry decision. Evidence boundary: Host coroutine/service lifecycle only; platform process death and deadlines are separate.
+Gate contract: Maps: Requirement `Cluster jobs are independent and bounded`; Scenario `A bounded job finishes`. Preconditions: Robolectric runs injected success, retry, throwing and timed-out runners. Observable result: Each run reports completion for its start parameters exactly once with its expected retry decision. Evidence boundary: Host coroutine and service lifecycle. Platform process death and deadlines are separate.
 
-# Gate: ./gradlew testUnit --tests ru.voboost.ClusterJobServiceTest.immediateStopAlwaysFinishesTheOwnedJob
+# Gate: ./gradlew testUnit --tests ru.voboost.ClusterJobServiceTest.stopWithSeparateParametersCancelsTheMatchingJob
 
-Gate contract: Maps: Requirement `Cluster jobs are independent and bounded`; Scenario `A bounded job finishes or is stopped`, immediate-stop branch. Preconditions: Robolectric starts and immediately stops ten jobs. Observable result: Each owned job finishes exactly once with retry even when cancellation precedes worker dispatch. Evidence boundary: Host service lifecycle only; platform process death is not observed.
+Gate contract: Maps: Requirement `Cluster jobs are independent and bounded`; Scenario `A job is stopped or superseded`, distinct callback parameters branch. Preconditions: Robolectric starts a suspended runner and stops the same job ID using a distinct parameters object. Observable result: The matching stop cancels delivery, returns the retry decision and leaves no runner completion. Evidence boundary: Host service lifecycle. Android Binder delivery is separate.
+
+# Gate: ./gradlew testUnit --tests ru.voboost.ClusterJobServiceTest.immediateStopRequestsRetryWithoutReportingCompletion
+
+Gate contract: Maps: Requirement `Cluster jobs are independent and bounded`; Scenario `A job is stopped or superseded`, immediate-stop branch. Preconditions: Robolectric starts and immediately stops ten jobs. Observable result: Each stop requests retry, retires the run token and allows a coalesced wake after teardown. No stopped run reports completion. Evidence boundary: Host service lifecycle. Platform process death is separate.
+
+# Gate: ./gradlew testUnit --tests ru.voboost.ClusterJobServiceTest.supersededRunCannotFinishTheReplacementOrReleaseItsWakeEarly
+
+Gate contract: Maps: Requirement `Cluster jobs are independent and bounded`; Scenario `A job is stopped or superseded`, replacement branch. Preconditions: A new run with the same job ID replaces a suspended runner whose cancellation cleanup is temporarily blocked. Observable result: Only the replacement reports completion, and the coalesced wake waits for the old runner's cleanup. Evidence boundary: Host service lifecycle. Android scheduling deadlines are separate.
+
+# Gate: ./gradlew testUnit --tests ru.voboost.ClusterJobServiceTest.staleQueuedCompletionDoesNotRemoveTheReplacement
+
+Gate contract: Maps: Requirement `Cluster jobs are independent and bounded`; Scenario `A job is stopped or superseded`, queued completion branch. Preconditions: The completion of an old run is queued when a new run owns the same job ID. Observable result: The old callback leaves the replacement's ownership intact, and the replacement can report its own completion. Evidence boundary: Host main-loop ordering. Platform callbacks are separate.
+
+# Gate: ./gradlew testUnit --tests ru.voboost.ClusterJobServiceTest.activeDeliveryIsNotCancelledAndRetryCompletionSchedulesTheLatchedWake
+
+Gate contract: Maps: Requirement `Cluster jobs are independent and bounded`; Scenario `A bounded job finishes`, coalesced wake branch. Preconditions: Robolectric stops the other job ID and latches a wake during delivery. The framework callback is modeled as a main-loop message. Observable result: The active run is not interrupted and its retry completion reaches the framework callback before the wake replaces the deferred job. Evidence boundary: Host main-loop ordering and scheduler shadow. System-server scheduling is separate.
 
 # Unverified: Android cluster background execution
 
@@ -117,4 +139,4 @@ Maps: Requirement `Cluster transport uses the paired mutual TLS identity`; Scena
 
 ### Unverified: Android cluster background execution
 
-Maps: Requirement `Cluster jobs are independent and bounded`; both scenarios beyond the host lifecycle model. Unavailable observation: Real thirty-second deadline, boot, system-UID private wake delivery, local vehicle network constraints, process death and OEM background scheduling. Why unavailable: Robolectric does not execute target firmware scheduling or networking. Closure evidence: Install the exact APK on named Android targets, exercise these triggers and cancellations, and capture bounded runs without a resident foreground process.
+Maps: Requirement `Cluster jobs are independent and bounded`; all scenarios beyond the host lifecycle model. Unavailable observation: Real thirty-second deadline, boot, system-UID private wake delivery, local vehicle network constraints, process death and OEM background scheduling. Why unavailable: Robolectric does not execute target firmware scheduling or networking. Closure evidence: Install the exact APK on named Android targets, exercise these triggers and cancellations, and capture bounded runs without a resident foreground process.

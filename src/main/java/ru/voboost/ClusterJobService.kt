@@ -3,6 +3,8 @@ package ru.voboost
 import android.app.job.JobParameters
 import android.app.job.JobService
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -16,7 +18,6 @@ import ru.voboost.cluster.ClusterCourier
 import ru.voboost.cluster.ClusterDeliveryResult
 import ru.voboost.cluster.LocalSocketClusterGateway
 import ru.voboost.cluster.PinnedClusterTransport
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal fun interface ClusterJobRunner {
@@ -45,36 +46,39 @@ internal object ClusterRuntime {
 /** Owns one bounded asynchronous run per JobScheduler invocation. */
 class ClusterJobService : JobService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val active = ConcurrentHashMap<JobParameters, Job>()
+    private val main = Handler(Looper.getMainLooper())
+
+    // JobService callbacks and ownership changes run on the main looper.
+    private val active = mutableMapOf<Int, Job>()
     internal var jobFinisher: ((JobParameters, Boolean) -> Unit)? = null
 
     override fun onStartJob(params: JobParameters): Boolean {
-        val finished = AtomicBoolean(false)
+        val id = params.jobId
+        val context = applicationContext
         val retry = AtomicBoolean(true)
         val job =
             scope.launch(start = CoroutineStart.LAZY) {
                 try {
-                    retry.set(ClusterRuntime.run(applicationContext) == ClusterDeliveryResult.RETRY)
+                    retry.set(ClusterRuntime.run(context) == ClusterDeliveryResult.RETRY)
                 } catch (_: CancellationException) {
                     Logger.debug("ClusterJobService", "Delivery cancelled")
-                    retry.set(true)
                 } catch (failure: Exception) {
                     Logger.error("ClusterJobService", "Delivery failed: ${failure.javaClass.simpleName}")
-                    retry.set(true)
                 }
             }
         ClusterScheduler.deliveryStarted(job)
-        active.put(params, job)?.cancel()
+        active.put(id, job)?.cancel()
         job.invokeOnCompletion {
-            active.remove(params, job)
-            try {
-                if (finished.compareAndSet(false, true)) {
-                    (jobFinisher ?: { value, again -> jobFinished(value, again) })(params, retry.get())
+            main.post {
+                try {
+                    if (active.remove(id, job)) {
+                        (jobFinisher ?: ::jobFinished)(params, retry.get())
+                    }
+                } finally {
+                    // The framework also posts jobFinished to the main looper.
+                    // Let that callback reach JobScheduler before a latched wake replaces its retry.
+                    main.post { ClusterScheduler.deliveryFinished(context, job) }
                 }
-            } finally {
-                // JobScheduler has finished the original token before a
-                // coalesced wake may replace its deferred retry schedule.
-                ClusterScheduler.deliveryFinished(applicationContext, job)
             }
         }
         job.start()
@@ -82,11 +86,12 @@ class ClusterJobService : JobService() {
     }
 
     override fun onStopJob(params: JobParameters): Boolean {
-        active.remove(params)?.cancel()
+        active.remove(params.jobId)?.cancel()
         return true
     }
 
     override fun onDestroy() {
+        active.clear()
         scope.cancel()
         super.onDestroy()
     }
